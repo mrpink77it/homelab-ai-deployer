@@ -41,6 +41,39 @@ echo "[+] Installazione/Verifica del tool di isolamento 'uv'..."
 if ! command -v uv &> /dev/null; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
+if [ -f "$USER_HOME/.cargo/bin/uv" ]; thenset -euo pipefail
+
+if [ "$EUID" -ne 0 ]; then
+    echo "[-] Errore: Eseguire lo script con i privilegi di root o tramite sudo."
+    exit 1
+fi
+
+INSTALL_USER="${SUDO_USER:-root}"
+USER_HOME=$(eval echo "~$INSTALL_USER")
+APP_DIR="/opt/markitdown-server"
+DB_NAME="markitdown_db"
+DB_USER="markitdown_user"
+DB_PASS="markitdown_secure_pass_$(openssl rand -hex 6)"
+
+echo "[+] Aggiornamento del sistema operativo Debian 13..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y && apt-get upgrade -y
+apt-get install -y curl git ufw postgresql postgresql-contrib build-essential libffi-dev libssl-dev libpq-dev python3-dev psutil python3-pip
+
+echo "[+] Configurazione del database PostgreSQL..."
+systemctl start postgresql
+systemctl enable postgresql
+
+su - postgres -c "psql -t -A -c \"SELECT 1 FROM pg_roles WHERE rolname='${DB_USER}'\"" | grep -q 1 || \
+    su - postgres -c "psql -c \"CREATE USER ${DB_USER} WITH PASSWORD '${DB_PASS}';\""
+
+su - postgres -c "psql -t -A -c \"SELECT 1 FROM pg_database WHERE datname='${DB_NAME}'\"" | grep -q 1 || \
+    su - postgres -c "psql -c \"CREATE DATABASE ${DB_NAME} OWNER ${DB_USER};\""
+
+echo "[+] Installazione/Verifica del tool di isolamento 'uv'..."
+if ! command -v uv &> /dev/null; then
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
 if [ -f "$USER_HOME/.cargo/bin/uv" ]; then
     ln -sf "$USER_HOME/.cargo/bin/uv" /usr/local/bin/uv
 elif [ -f "/root/.cargo/bin/uv" ]; then
@@ -55,7 +88,7 @@ if [ -d "${APP_DIR}" ]; then
     uv pip install --upgrade fastapi uvicorn markitdown[all] pydantic python-multipart psycopg2-binary passlib bcrypt python-jose aiofiles psutil
 else
     echo "[*] Prima installazione in corso..."
-    mkdir -p "${APP_DIR}"/{app,storage/uploads,storage/converted,database,logs}
+    mkdir -p "${APP_DIR}"/{app,storage/uploads,storage/converted,storage/zips,database,logs}
     cd "${APP_DIR}"
     uv venv .venv --python 3.13
     source .venv/bin/activate
@@ -65,6 +98,7 @@ else
 import os
 import shutil
 import zipfile
+import uuid
 import psutil
 from datetime import datetime, timedelta
 from typing import List, Optional
@@ -78,12 +112,12 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from markitdown import MarkItDown
 
-SECRET_KEY = "markitdown_super_secret_key_change_in_production"
+SECRET_KEY = "markitdown_enterprise_super_secret_key_change_in_production"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 1440
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
 DB_HOST = "localhost"
 DB_NAME = "markitdown_db"
@@ -93,8 +127,9 @@ DB_PASS = os.getenv("DB_PASS", "markitdown_secure_pass_change_me")
 STORAGE_DIR = "/opt/markitdown-server/storage"
 UPLOADS_DIR = os.path.join(STORAGE_DIR, "uploads")
 CONVERTED_DIR = os.path.join(STORAGE_DIR, "converted")
+ZIPS_DIR = os.path.join(STORAGE_DIR, "zips")
 
-app = FastAPI(title="MarkItDown Core Server", version="2.0.0")
+app = FastAPI(title="MarkItDown Enterprise Server", version="3.0.0")
 markitdown_engine = MarkItDown()
 
 def get_db():
@@ -118,22 +153,28 @@ def init_db():
             must_change_email BOOLEAN DEFAULT TRUE,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS folders (
+            id SERIAL PRIMARY KEY,
+            name VARCHAR(255) NOT NULL,
+            owner_id INTEGER REFERENCES users(id),
+            share_scope VARCHAR(50) DEFAULT 'private', -- 'private', 'shared', 'global'
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
         CREATE TABLE IF NOT EXISTS documents (
             id SERIAL PRIMARY KEY,
             filename VARCHAR(255) NOT NULL,
             original_path TEXT NOT NULL,
             converted_path TEXT,
             owner_id INTEGER REFERENCES users(id),
-            is_shared BOOLEAN DEFAULT FALSE,
-            share_scope VARCHAR(50) DEFAULT 'private',
+            folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+            share_scope VARCHAR(50) DEFAULT 'private', -- 'private', 'folder', 'global'
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
     conn.commit()
     
-    # Crea admin di default se non esiste
     cur.execute("SELECT COUNT(*) FROM users WHERE is_admin = TRUE;")
-    if cur.fetchone()[0] == 0:
+    if cur.fetchone()['count'] == 0:
         default_pass = pwd_context.hash("admin1234")
         cur.execute(
             "INSERT INTO users (email, password_hash, is_admin, must_change_email) VALUES (%s, %s, %s, %s)",
@@ -163,10 +204,10 @@ def web_ui():
         <header class="border-b border-slate-800 bg-slate-900/50 backdrop-blur px-6 py-4 flex justify-between items-center">
             <div class="flex items-center space-x-3">
                 <span class="text-xl font-bold tracking-tight text-sky-400">MarkItDown</span>
-                <span class="text-xs bg-slate-800 text-slate-400 px-2 py-1 rounded">Engine v2.0</span>
+                <span class="text-xs bg-slate-800 text-slate-400 px-2 py-1 rounded">Engine v3.0</span>
             </div>
             <div class="flex items-center space-x-4">
-                <button onclick="toggleTheme()" class="p-2 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 text-sm">Tema</button>
+                <button onclick="toggleTheme()" class="p-2 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 text-sm">Tema (Dark/Light)</button>
                 <button onclick="startTour()" class="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-sm font-medium">Tour Guidato</button>
             </div>
         </header>
@@ -174,19 +215,20 @@ def web_ui():
         <main class="flex-1 max-w-6xl w-full mx-auto p-6 grid grid-cols-1 md:grid-cols-3 gap-6">
             <div class="md:col-span-2 space-y-6">
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl">
-                    <h1 class="text-2xl font-bold mb-2">Conversione Documenti Universale</h1>
-                    <p class="text-slate-400 text-sm mb-6">Trascina o seleziona uno o più file (Office, PDF, Immagini, Audio) per convertirli istantaneamente in Markdown pulito per LLM e Knowledge Base.</p>
+                    <h1 class="text-2xl font-bold mb-2">Conversione Universale & Batch</h1>
+                    <p class="text-slate-400 text-sm mb-6">Trascina documenti multipli (Office, PDF, Immagini, Audio) per la conversione in Markdown pulito. Supporto download singolo o archivio ZIP cumulativo.</p>
                     
                     <div id="dropzone" class="border-2 border-dashed border-slate-700 hover:border-sky-500 rounded-lg p-8 text-center cursor-pointer transition bg-slate-950/50">
                         <input type="file" id="fileInput" multiple class="hidden" onchange="handleFiles(this.files)">
                         <p class="text-slate-300 font-medium mb-1">Trascina i file qui oppure <span class="text-sky-400 underline">selezionali</span></p>
-                        <p class="text-xs text-slate-500">Supporta batch processing e download cumulativo ZIP</p>
+                        <p class="text-xs text-slate-500">Batch processing e condivisione granulare integrati</p>
                     </div>
+                    <div id="batchResult" class="mt-4 hidden"></div>
                 </div>
 
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">
                     <h2 class="text-lg font-semibold mb-4">Risorse di Sistema in Tempo Reale</h2>
-                    <div id="sysStats" class="grid grid-cols-3 gap-4 text-center">
+                    <div class="grid grid-cols-3 gap-4 text-center">
                         <div class="bg-slate-950 p-4 rounded-lg border border-slate-800">
                             <div class="text-xs text-slate-500 mb-1">CPU Load</div>
                             <div id="cpuUsage" class="text-xl font-bold text-sky-400">--%</div>
@@ -226,7 +268,7 @@ def web_ui():
                 document.documentElement.classList.toggle('dark');
             }
             function startTour() {
-                alert("Benvenuto nel tour guidato:\\n1. Carica file singoli o batch nell'area dedicata.\\n2. Monitora le risorse di sistema in tempo reale.\\n3. Sfrutta le API sulla porta 10001 per i tuoi agenti LLM.");
+                alert("Tour Guidato MarkItDown:\\n1. Area Upload: Trascina file singoli o multipli (batch).\\n2. Condivisione: Gestisci i permessi per file, cartella o database globale.\\n3. API Agenti: Sfrutta la porta 10001 per integrazioni LLM.\\n4. Risorse: Monitora CPU, RAM e Storage in tempo reale.");
             }
             async function fetchStats() {
                 try {
@@ -240,6 +282,22 @@ def web_ui():
             setInterval(fetchStats, 3000);
             fetchStats();
 
+            let authToken = '';
+            async function login(e) {
+                e.preventDefault();
+                const formData = new URLSearchParams();
+                formData.append('username', document.getElementById('email').value);
+                formData.append('password', document.getElementById('password').value);
+                const res = await fetch('/api/auth/login', { method: 'POST', body: formData });
+                if(res.ok) {
+                    const data = await res.json();
+                    authToken = data.access_token;
+                    alert('Autenticazione riuscita!');
+                } else {
+                    alert('Credenziali non valide.');
+                }
+            }
+
             const dropzone = document.getElementById('dropzone');
             dropzone.onclick = () => document.getElementById('fileInput').click();
             dropzone.ondragover = (e) => { e.preventDefault(); dropzone.classList.add('border-sky-500'); };
@@ -250,20 +308,30 @@ def web_ui():
                 handleFiles(e.dataTransfer.files);
             };
 
-            function handleFiles(files) {
-                alert(`Ricevuti ${files.length} file in coda per la conversione.`);
-            }
-
-            async function login(e) {
-                e.preventDefault();
-                const formData = new URLSearchParams();
-                formData.append('username', document.getElementById('email').value);
-                formData.append('password', document.getElementById('password').value);
-                const res = await fetch('/token', { method: 'POST', body: formData });
+            async function handleFiles(files) {
+                if(!authToken) {
+                    alert('Effettua prima il login per caricare e convertire i file.');
+                    return;
+                }
+                const formData = new FormData();
+                for(let file of files) {
+                    formData.append('files', file);
+                }
+                const res = await fetch('/api/convert/batch', {
+                    method: 'POST',
+                    headers: { 'Authorization': 'Bearer ' + authToken },
+                    body: formData
+                });
                 if(res.ok) {
-                    alert('Login effettuato con successo!');
+                    const data = await res.json();
+                    const batchDiv = document.getElementById('batchResult');
+                    batchDiv.classList.remove('hidden');
+                    batchDiv.innerHTML = `<div class="p-4 bg-slate-950 rounded border border-slate-800 text-sm">
+                        <p class="text-green-400 font-medium mb-2">Conversione batch completata (${data.converted_count} file).</p>
+                        <a href="/api/download/zip/${data.batch_id}" class="text-sky-400 underline font-medium">Scarica archivio ZIP cumulativo</a>
+                    </div>`;
                 } else {
-                    alert('Credenziali non valide.');
+                    alert('Errore durante la conversione batch.');
                 }
             }
         </script>
@@ -279,30 +347,55 @@ def system_stats():
         "disk": psutil.disk_usage(STORAGE_DIR).percent
     }
 
-@app.post("/token")
-def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db = Depends(get_db)):
+@app.post("/api/auth/login")
+def login(form_data: OAuth2PasswordRequestForm = Depends(), db = Depends(get_db)):
     cur = db.cursor()
     cur.execute("SELECT id, email, password_hash FROM users WHERE email = %s", (form_data.username,))
     user = cur.fetchone()
     cur.close()
     if not user or not pwd_context.verify(form_data.password, user['password_hash']):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenziali errate")
-    return {"access_token": user['email'], "token_type": "bearer"}
+    
+    token_data = {"sub": user['email']}
+    token = jwt.encode(token_data, SECRET_KEY, algorithm=ALGORITHM)
+    return {"access_token": token, "token_type": "bearer"}
 
-@app.post("/api/convert")
-def convert_document(file: UploadFile = File(...)):
-    file_path = os.path.join(UPLOADS_DIR, file.filename)
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+@app.post("/api/convert/batch")
+def convert_batch(files: List[UploadFile] = File(...), db = Depends(get_db)):
+    batch_id = str(uuid.uuid4())
+    batch_folder = os.path.join(CONVERTED_DIR, batch_id)
+    os.makedirs(batch_folder, exist_ok=True)
     
-    result = markitdown_engine.convert(file_path)
-    conv_filename = f"{os.path.splitext(file.filename)[0]}.md"
-    conv_path = os.path.join(CONVERTED_DIR, conv_filename)
-    
-    with open(conv_path, "w", encoding="utf-8") as f:
-        f.write(result.text_content)
+    converted_count = 0
+    for file in files:
+        orig_path = os.path.join(UPLOADS_DIR, f"{uuid.uuid4()}_{file.filename}")
+        with open(orig_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
         
-    return {"filename": file.filename, "markdown_file": conv_filename, "content": result.text_content}
+        try:
+            res = markitdown_engine.convert(orig_path)
+            md_filename = f"{os.path.splitext(file.filename)[0]}.md"
+            conv_path = os.path.join(batch_folder, md_filename)
+            with open(conv_path, "w", encoding="utf-8") as f:
+                f.write(res.text_content)
+            converted_count += 1
+        except Exception as e:
+            pass
+            
+    zip_path = os.path.join(ZIPS_DIR, f"{batch_id}.zip")
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for root, dirs, files_in_dir in os.walk(batch_folder):
+            for file in files_in_dir:
+                zipf.write(os.path.join(root, file), file)
+                
+    return {"batch_id": batch_id, "converted_count": converted_count}
+
+@app.get("/api/download/zip/{batch_id}")
+def download_zip(batch_id: str):
+    zip_path = os.path.join(ZIPS_DIR, f"{batch_id}.zip")
+    if not os.path.exists(zip_path):
+        raise HTTPException(status_code=404, detail="Archivio non trovato")
+    return FileResponse(zip_path, media_type='application/zip', filename=f"markitdown_batch_{batch_id[:8]}.zip")
 EOF
 fi
 
