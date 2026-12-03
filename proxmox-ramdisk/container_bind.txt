@@ -1,0 +1,6 @@
+# Nel file /etc/pve/lxc/<CTID_UNSLOTH>.conf (sola lettura sui modelli, lettura/scrittura se scarica direttamente)
+mp0: /mnt/ramdisk/models,mp=/mnt/ramdisk/models
+
+# Nel file /etc/pve/lxc/<CTID_HERMES>.conf (accesso completo al workspace progetti e visibilità modelli)
+mp0: /mnt/ramdisk/workspace,mp=/mnt/ramdisk/workspace
+mp1: /mnt/ramdisk/models,mp=/mnt/ramdisk/models,ro=1

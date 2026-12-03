@@ -1,0 +1,11 @@
+[Unit]
+Description=Inizializza sottodirectory e permessi su /mnt/ramdisk
+After=mnt-ramdisk.mount
+RequiresMountsFor=/mnt/ramdisk
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mount-ramdisk.sh
+
+[Install]
+WantedBy=multi-user.target
