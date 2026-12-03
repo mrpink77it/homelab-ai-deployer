@@ -1,0 +1,4 @@
+root@nettuno:~# cat /etc/fstab 
+# <file system> <mount point> <type> <options> <dump> <pass>
+proc /proc proc defaults 0 0
+tmpfs /mnt/ramdisk tmpfs defaults,size=40G 0 0
