@@ -1,4 +1,4 @@
-# Ubuntu AI Scripts - W.I.P. - NOT FOR PRODUCTION USE
+Raccolta di script e procedure per implementazione IA locale
 
 ---
 
