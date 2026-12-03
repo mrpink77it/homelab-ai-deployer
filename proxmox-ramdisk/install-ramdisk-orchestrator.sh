@@ -1,0 +1,775 @@
+#!/bin/bash
+set -euo pipefail
+
+APP_DIR="/opt/ramdisk-orchestrator"
+BACKUP_DIR="/var/backups/unsloth-configs"
+START_PORT=8192
+
+echo "=== Installazione Proxmox RAMDisk & Unsloth Orchestrator ==="
+
+# 1. Trova la prima porta libera a partire da 8192
+PORT=$START_PORT
+while ss -tuln | grep -q ":${PORT} "; do
+    echo "Porta ${PORT} occupata, passo alla successiva..."
+    PORT=$((PORT + 1))
+done
+echo "[OK] Porta selezionata: ${PORT}"
+
+# 2. Crea directory e genera token Web UI
+mkdir -p "$APP_DIR" "$BACKUP_DIR"
+WEB_TOKEN=$(openssl rand -hex 16)
+
+cat <<EOF > "${APP_DIR}/config.json"
+{
+  "web_port": ${PORT},
+  "web_token": "${WEB_TOKEN}",
+  "ramdisk_models_dir": "/mnt/ramdisk/models",
+  "ramdisk_max_gb": 32,
+  "gpu_vram_max_gb": 16,
+  "unsloth": {
+    "mode": "pct",
+    "ctid": "107",
+    "endpoint_url": "http://127.0.0.1:8000/v1",
+    "api_token": "sk-unsloth-local",
+    "hf_cache_host_path": "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub",
+    "config_path_in_ct": "/opt/unsloth_data/config.yaml",
+    "service_name": "unsloth-studio",
+    "ssh_host": "",
+    "ssh_port": 22,
+    "ssh_user": "root",
+    "ssh_password": ""
+  },
+  "agent": {
+    "name": "Hermes / OpenClaw",
+    "endpoint_url": "http://127.0.0.1:8080",
+    "api_token": "",
+    "ctid": "",
+    "ssh_host": "",
+    "ssh_port": 22,
+    "ssh_user": "root",
+    "ssh_password": ""
+  }
+}
+EOF
+
+# 3. Crea script di ripristino al boot (garantisce config originale al riavvio)
+cat <<'EOF' > "${APP_DIR}/restore_orig.py"
+#!/usr/bin/env python3
+import json, os, subprocess
+
+CONFIG_FILE = "/opt/ramdisk-orchestrator/config.json"
+BACKUP_DIR = "/var/backups/unsloth-configs"
+ORIG_FILE = os.path.join(BACKUP_DIR, "unsloth_config.orig")
+
+def main():
+    if not os.path.exists(ORIG_FILE) or not os.path.exists(CONFIG_FILE):
+        print("Nessuna configurazione originale da ripristinare.")
+        return
+
+    with open(CONFIG_FILE, "r") as f:
+        cfg = json.load(f)
+
+    u = cfg.get("unsloth", {})
+    ctid = str(u.get("ctid", "")).strip()
+    target_path = u.get("config_path_in_ct", "").strip()
+
+    if u.get("mode") == "pct" and ctid and target_path:
+        status = subprocess.run(["pct", "status", ctid], capture_output=True, text=True).stdout
+        if "running" in status:
+            subprocess.run(["pct", "push", ctid, ORIG_FILE, target_path], check=False)
+            svc = u.get("service_name", "").strip()
+            if svc:
+                subprocess.run(["pct", "exec", ctid, "--", "systemctl", "restart", svc], check=False)
+            print(f"Ripristinato {target_path} su LXC {ctid}")
+        else:
+            # Se il container è spento, montiamo temporaneamente o attendiamo avvio
+            subprocess.run(["pct", "mount", ctid], check=False)
+            rootfs_target = f"/var/lib/lxc/{ctid}/rootfs{target_path}"
+            if os.path.exists(os.path.dirname(rootfs_target)):
+                subprocess.run(["cp", "-f", ORIG_FILE, rootfs_target], check=False)
+            subprocess.run(["pct", "unmount", ctid], check=False)
+            print(f"Ripristinato {target_path} su rootfs spento LXC {ctid}")
+
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x "${APP_DIR}/restore_orig.py"
+
+# 4. Crea il Backend + Frontend Web App (Python standard library)
+cat <<'EOF' > "${APP_DIR}/app.py"
+#!/usr/bin/env python3
+import http.server
+import socketserver
+import json
+import os
+import re
+import glob
+import shutil
+import subprocess
+import urllib.request
+from datetime import datetime
+from urllib.parse import urlparse, parse_qs
+
+APP_DIR = "/opt/ramdisk-orchestrator"
+CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+BACKUP_DIR = "/var/backups/unsloth-configs"
+ORIG_FILE = os.path.join(BACKUP_DIR, "unsloth_config.orig")
+
+def load_config():
+    with open(CONFIG_FILE, "r") as f:
+        return json.load(f)
+
+def save_config(cfg):
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+def get_dir_size_gb(path):
+    if not os.path.exists(path):
+        return 0.0
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            if not os.path.islink(fp):
+                total += os.path.getsize(fp)
+    return round(total / (1024**3), 2)
+
+def classify_model(name):
+    n = name.lower()
+    if any(k in n for k in ["embed", "bge-", "nomic", "8b", "7b", "3b", "4b", "mini", "ocr", "audio"]):
+        return "embedding_triage"
+    elif any(k in n for k in ["24b", "27b", "32b", "devstral", "architect", "70b"]):
+        return "architect"
+    else:
+        return "coding"
+
+def estimate_vram_gb(size_gb, name):
+    # Stima peso modello + overhead KV cache (~18%)
+    n = name.lower()
+    if "embed" in n or "bge" in n:
+        return round(size_gb * 1.1, 2)
+    return round(size_gb * 1.18 + 0.8, 2)
+
+def discover_models(cfg):
+    models = []
+    seen = set()
+    u = cfg.get("unsloth", {})
+    endpoint = u.get("endpoint_url", "").rstrip("/")
+    token = u.get("api_token", "")
+    cache_dir = u.get("hf_cache_host_path", "")
+
+    # 1. Prova lettura dall'endpoint API (/v1/models)
+    if endpoint:
+        try:
+            url = endpoint if endpoint.endswith("/models") else f"{endpoint}/models"
+            req = urllib.request.Request(url)
+            if token:
+                req.add_header("Authorization", f"Bearer {token}")
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode())
+                for item in data.get("data", []):
+                    mid = item.get("id", "")
+                    if mid and mid not in seen:
+                        seen.add(mid)
+                        # Cerca corrispondenza su disco per calcolare il peso reale
+                        disk_path = ""
+                        size_gb = 4.5
+                        if cache_dir and os.path.exists(cache_dir):
+                            clean = mid.replace("/", "--")
+                            for d in os.listdir(cache_dir):
+                                if clean.lower() in d.lower():
+                                    disk_path = os.path.join(cache_dir, d)
+                                    size_gb = get_dir_size_gb(disk_path)
+                                    break
+                        models.append({
+                            "id": mid,
+                            "source": "endpoint",
+                            "disk_path": disk_path,
+                            "size_gb": size_gb,
+                            "vram_est_gb": estimate_vram_gb(size_gb, mid),
+                            "category": classify_model(mid)
+                        })
+        except Exception:
+            pass
+
+    # 2. Integra con i modelli locali presenti nella cache HuggingFace
+    if cache_dir and os.path.exists(cache_dir):
+        for entry in sorted(os.listdir(cache_dir)):
+            if entry.startswith("models--"):
+                full_path = os.path.join(cache_dir, entry)
+                human_name = entry.replace("models--", "").replace("--", "/", 1)
+                if human_name not in seen and not any(human_name in s for s in seen):
+                    seen.add(human_name)
+                    size_gb = get_dir_size_gb(full_path)
+                    models.append({
+                        "id": human_name,
+                        "source": "hf_cache",
+                        "disk_path": full_path,
+                        "size_gb": size_gb,
+                        "vram_est_gb": estimate_vram_gb(size_gb, human_name),
+                        "category": classify_model(human_name)
+                    })
+    return models
+
+def run_remote_cmd(u_cfg, cmd_list):
+    mode = u_cfg.get("mode", "pct")
+    if mode == "pct":
+        ctid = str(u_cfg.get("ctid", "")).strip()
+        return subprocess.run(["pct", "exec", ctid, "--"] + cmd_list, capture_output=True, text=True)
+    else:
+        host = u_cfg.get("ssh_host", "")
+        port = str(u_cfg.get("ssh_port", 22))
+        user = u_cfg.get("ssh_user", "root")
+        pwd = u_cfg.get("ssh_password", "")
+        ssh_base = ["ssh", "-o", "StrictHostKeyChecking=no", "-p", port, f"{user}@{host}"]
+        if pwd and shutil.which("sshpass"):
+            ssh_base = ["sshpass", "-p", pwd] + ssh_base
+        return subprocess.run(ssh_base + [" ".join(cmd_list)], capture_output=True, text=True)
+
+def pull_config_from_target(u_cfg, local_dest):
+    mode = u_cfg.get("mode", "pct")
+    remote_path = u_cfg.get("config_path_in_ct", "")
+    if mode == "pct":
+        ctid = str(u_cfg.get("ctid", "")).strip()
+        res = subprocess.run(["pct", "pull", ctid, remote_path, local_dest], capture_output=True, text=True)
+        return res.returncode == 0, res.stderr
+    else:
+        host = u_cfg.get("ssh_host", "")
+        port = str(u_cfg.get("ssh_port", 22))
+        user = u_cfg.get("ssh_user", "root")
+        pwd = u_cfg.get("ssh_password", "")
+        scp_base = ["scp", "-o", "StrictHostKeyChecking=no", "-P", port, f"{user}@{host}:{remote_path}", local_dest]
+        if pwd and shutil.which("sshpass"):
+            scp_base = ["sshpass", "-p", pwd] + scp_base
+        res = subprocess.run(scp_base, capture_output=True, text=True)
+        return res.returncode == 0, res.stderr
+
+def push_config_to_target(u_cfg, local_src):
+    mode = u_cfg.get("mode", "pct")
+    remote_path = u_cfg.get("config_path_in_ct", "")
+    if mode == "pct":
+        ctid = str(u_cfg.get("ctid", "")).strip()
+        res = subprocess.run(["pct", "push", ctid, local_src, remote_path], capture_output=True, text=True)
+        return res.returncode == 0, res.stderr
+    else:
+        host = u_cfg.get("ssh_host", "")
+        port = str(u_cfg.get("ssh_port", 22))
+        user = u_cfg.get("ssh_user", "root")
+        pwd = u_cfg.get("ssh_password", "")
+        scp_base = ["scp", "-o", "StrictHostKeyChecking=no", "-P", port, local_src, f"{user}@{host}:{remote_path}"]
+        if pwd and shutil.which("sshpass"):
+            scp_base = ["sshpass", "-p", pwd] + scp_base
+        res = subprocess.run(scp_base, capture_output=True, text=True)
+        return res.returncode == 0, res.stderr
+
+def apply_ramdisk_start(selected_models):
+    cfg = load_config()
+    u = cfg["unsloth"]
+    rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
+    os.makedirs(rd_dir, exist_ok=True)
+    logs = []
+
+    # 1. Copia i modelli selezionati in RAMDisk (e risolve eventuali symlink HF blobs)
+    copied_paths = []
+    for m in selected_models:
+        src = m.get("disk_path", "")
+        if src and os.path.exists(src):
+            folder_name = os.path.basename(src)
+            dst = os.path.join(rd_dir, folder_name)
+            if not os.path.exists(dst):
+                shutil.copytree(src, dst, symlinks=False)
+                logs.append(f"Copiato {m['id']} in {dst}")
+            else:
+                logs.append(f"Già presente in RAMDisk: {m['id']}")
+            copied_paths.append(dst)
+        else:
+            logs.append(f"ATTENZIONE: path disco non trovato per {m['id']}, salto copia file.")
+
+    # 2. Legge file di configurazione da Unsloth
+    tmp_current = os.path.join(BACKUP_DIR, "current_fetched.conf")
+    ok, err = pull_config_from_target(u, tmp_current)
+    if not ok:
+        return False, f"Impossibile leggere config Unsloth ({u.get('config_path_in_ct')}): {err}\n" + "\n".join(logs)
+
+    # 3. Salva la copia .orig immutabile (solo la primissima volta)
+    if not os.path.exists(ORIG_FILE):
+        shutil.copy2(tmp_current, ORIG_FILE)
+        logs.append("Creato snapshot originale immutabile (unsloth_config.orig).")
+
+    # 4. Crea backup con rotazione ultimi 10
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    bkp_file = os.path.join(BACKUP_DIR, f"unsloth_config_{ts}.bak")
+    shutil.copy2(tmp_current, bkp_file)
+    all_bkps = sorted(glob.glob(os.path.join(BACKUP_DIR, "unsloth_config_*.bak")))
+    while len(all_bkps) > 10:
+        oldest = all_bkps.pop(0)
+        os.remove(oldest)
+    logs.append(f"Backup creato: {os.path.basename(bkp_file)} (totale salvati: {len(all_bkps)}/10)")
+
+    # 5. Sostituisce il path dei modelli nel file di configurazione
+    with open(tmp_current, "r", encoding="utf-8", errors="ignore") as f:
+        content = f.read()
+
+    old_base = os.path.dirname(u.get("hf_cache_host_path", "").rstrip("/"))
+    # Sostituisce riferimenti al vecchio path cache o modelli con /mnt/ramdisk/models
+    updated_content = content
+    for possible_old in ["/opt/unsloth_data/huggingface/hub", "/opt/unsloth_data/models", old_base]:
+        if possible_old and possible_old in updated_content:
+            updated_content = updated_content.replace(possible_old, rd_dir)
+
+    # Se è un YAML/JSON/ENV senza path esplicito, aggiunge/aggiorna la chiave model_dir / HF_HUB_CACHE
+    if updated_content == content:
+        if u.get("config_path_in_ct", "").endswith(".json"):
+            try:
+                jdata = json.loads(content)
+                jdata["model_path"] = rd_dir
+                jdata["hf_hub_cache"] = rd_dir
+                updated_content = json.dumps(jdata, indent=2)
+            except Exception:
+                pass
+        else:
+            updated_content += f"\n# Injected by Proxmox RAMDisk Orchestrator\nHF_HUB_CACHE={rd_dir}\n"
+
+    tmp_modified = os.path.join(BACKUP_DIR, "modified_to_push.conf")
+    with open(tmp_modified, "w", encoding="utf-8") as f:
+        f.write(updated_content)
+
+    # 6. Push nuova configurazione e riavvio servizio Unsloth
+    ok_push, err_push = push_config_to_target(u, tmp_modified)
+    if not ok_push:
+        return False, f"Errore invio configurazione modificata: {err_push}"
+    logs.append(f"Configurazione aggiornata inviata a {u.get('config_path_in_ct')}")
+
+    svc = u.get("service_name", "").strip()
+    if svc:
+        res_rst = run_remote_cmd(u, ["systemctl", "restart", svc])
+        if res_rst.returncode == 0:
+            logs.append(f"Servizio '{svc}' riavviato con successo.")
+        else:
+            logs.append(f"Avviso riavvio '{svc}': {res_rst.stderr.strip()}")
+
+    return True, "\n".join(logs)
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Proxmox RAMDisk & Unsloth Orchestrator</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#3b82f6; --green:#10b981; --warn:#f59e0b; --red:#ef4444; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
+  .container { max-width: 1200px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 15px; margin-bottom: 20px; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  .tabs button { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 16px; border-radius: 6px; cursor: pointer; margin-left: 8px; }
+  .tabs button.active { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card h2 { font-size: 1.05rem; margin-top: 0; color: #93c5fd; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  .model-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #283548; font-size: 0.9rem; }
+  .model-item:last-child { border-bottom: none; }
+  .badge { font-size: 0.75rem; padding: 2px 6px; border-radius: 4px; background: #334155; color: #cbd5e1; }
+  .meters { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
+  .bar-bg { background: #0f172a; height: 14px; border-radius: 7px; overflow: hidden; margin-top: 8px; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; background: var(--green); transition: width 0.3s, background 0.3s; width: 0%; }
+  .btn-start { background: var(--green); color: #052e16; font-weight: 700; border: none; padding: 12px 24px; font-size: 1rem; border-radius: 8px; cursor: pointer; width: 100%; margin-top: 12px; }
+  .btn-start:hover { filter: brightness(1.1); }
+  .btn-save { background: var(--accent); color: white; border: none; padding: 10px 20px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
+  input, select { width: 100%; box-sizing: border-box; background: #0f172a; border: 1px solid var(--border); color: var(--text); padding: 8px; border-radius: 6px; }
+  pre { background: #020617; border: 1px solid var(--border); padding: 12px; border-radius: 8px; font-size: 0.85rem; overflow-x: auto; color: #a7f3d0; }
+  #loginOverlay { position: fixed; inset: 0; background: rgba(2,6,23,0.95); display: flex; align-items: center; justify-content: center; z-index: 999; }
+  .login-box { background: var(--card); padding: 28px; border-radius: 12px; border: 1px solid var(--border); width: 340px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="loginOverlay">
+  <div class="login-box">
+    <h2 style="margin-top:0">Autenticazione Richiesta</h2>
+    <p style="font-size:0.85rem; color:var(--muted)">Inserisci il Web Token di accesso all'orchestratore Proxmox.</p>
+    <input type="password" id="tokenInput" placeholder="Web Token..." style="margin-bottom:12px">
+    <button class="btn-save" style="width:100%" onclick="doLogin()">Accedi</button>
+    <p id="loginErr" style="color:var(--red); font-size:0.82rem; margin-top:8px"></p>
+  </div>
+</div>
+
+<div class="container">
+  <header>
+    <h1>⚡ Proxmox RAMDisk & Unsloth Orchestrator</h1>
+    <div class="tabs">
+      <button id="tabDashBtn" class="active" onclick="showTab('dash')">Modelli & RAMDisk</button>
+      <button id="tabCfgBtn" onclick="showTab('cfg')">Autenticazione & Connessioni</button>
+    </div>
+  </header>
+
+  <div id="dashView">
+    <div class="meters">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between">
+          <strong>Impatto RAMDisk (/mnt/ramdisk)</strong>
+          <span id="rdText">0.00 / 32 GB</span>
+        </div>
+        <div class="bar-bg"><div id="rdBar" class="bar-fill"></div></div>
+        <small style="color:var(--muted)">Attualmente occupato su disco RAM: <span id="rdCurrentUsed">0</span> GB</small>
+      </div>
+      <div class="card">
+        <div style="display:flex; justify-content:space-between">
+          <strong>Stima Occupazione GPU (VRAM)</strong>
+          <span id="vramText">0.00 / 16 GB</span>
+        </div>
+        <div class="bar-bg"><div id="vramBar" class="bar-fill"></div></div>
+        <small id="vramNote" style="color:var(--muted)">Include peso modello + stima KV Cache (~18%).</small>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="card">
+        <h2>1. Coding & Esecuzione Primaria</h2>
+        <div id="cat_coding">Caricamento...</div>
+      </div>
+      <div class="card">
+        <h2>2. System Architect & Ragionamento</h2>
+        <div id="cat_architect">Caricamento...</div>
+      </div>
+      <div class="card">
+        <h2>3. Embedding & Fast Triage</h2>
+        <div id="cat_embedding_triage">Caricamento...</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <button class="btn-start" onclick="startOrchestration()">▶ START: Copia su RAMDisk, Backup Config (Max 10) e Riavvia Unsloth</button>
+      <pre id="actionLog" style="margin-top:12px">Pronto. Seleziona i modelli desiderati e premi Start.</pre>
+    </div>
+  </div>
+
+  <div id="cfgView" class="hidden">
+    <div class="grid-3" style="grid-template-columns: 1fr 1fr;">
+      <div class="card">
+        <h2>Provider LLM (Unsloth Studio)</h2>
+        <div class="form-grid">
+          <div>
+            <label>Modalità Controllo</label>
+            <select id="u_mode">
+              <option value="pct">LXC Locale (pct exec/push)</option>
+              <option value="ssh">Remoto / Container via SSH</option>
+            </select>
+          </div>
+          <div><label>CTID Container LXC</label><input id="u_ctid" placeholder="107"></div>
+          <div><label>Endpoint API URL (IP:Porta)</label><input id="u_endpoint" placeholder="http://127.0.0.1:8000/v1"></div>
+          <div><label>API Token Unsloth</label><input type="password" id="u_token"></div>
+          <div><label>Path Cache HF su Host</label><input id="u_cache"></div>
+          <div><label>Path File Config nel Container</label><input id="u_cfgpath"></div>
+          <div><label>Nome Servizio Systemd</label><input id="u_svc" placeholder="unsloth-studio"></div>
+          <div><label>SSH Host / IP (se SSH)</label><input id="u_ssh_host" placeholder="192.168.1.107"></div>
+          <div><label>SSH Porta</label><input id="u_ssh_port" type="number" value="22"></div>
+          <div><label>SSH Utente</label><input id="u_ssh_user" value="root"></div>
+          <div style="grid-column: span 2"><label>SSH Password (opzionale)</label><input type="password" id="u_ssh_pwd"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Agente (Hermes / OpenClaw) & Limiti Hardware</h2>
+        <div class="form-grid">
+          <div><label>Nome Agente</label><input id="a_name"></div>
+          <div><label>CTID Agente (opzionale)</label><input id="a_ctid"></div>
+          <div><label>Endpoint URL Agente (IP:Porta)</label><input id="a_endpoint" placeholder="http://127.0.0.1:8080"></div>
+          <div><label>Gateway / API Token Agente</label><input type="password" id="a_token"></div>
+          <div><label>SSH Host Agente</label><input id="a_ssh_host"></div>
+          <div><label>SSH Porta Agente</label><input id="a_ssh_port" type="number" value="22"></div>
+          <div><label>SSH Utente Agente</label><input id="a_ssh_user" value="root"></div>
+          <div><label>SSH Password Agente</label><input type="password" id="a_ssh_pwd"></div>
+          <div><label>Capacità Max RAMDisk (GB)</label><input id="rd_max" type="number" value="32"></div>
+          <div><label>VRAM Scheda Video (GB)</label><input id="vram_max" type="number" value="16"></div>
+        </div>
+        <button class="btn-save" style="margin-top:16px; width:100%" onclick="saveSettings()">💾 Salva Configurazione</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let TOKEN = localStorage.getItem("rd_orch_token") || "";
+let MODELS = [];
+let CFG = {};
+
+function showTab(t) {
+  document.getElementById("dashView").classList.toggle("hidden", t !== "dash");
+  document.getElementById("cfgView").classList.toggle("hidden", t !== "cfg");
+  document.getElementById("tabDashBtn").classList.toggle("active", t === "dash");
+  document.getElementById("tabCfgBtn").classList.toggle("active", t === "cfg");
+}
+
+async function api(path, method="GET", body=null) {
+  const opts = { method, headers: { "X-Auth-Token": TOKEN, "Content-Type": "application/json" } };
+  if (body) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  if (r.status === 401) {
+    document.getElementById("loginOverlay").classList.remove("hidden");
+    throw new Error("Non autorizzato");
+  }
+  return r.json();
+}
+
+async function doLogin() {
+  TOKEN = document.getElementById("tokenInput").value.trim();
+  try {
+    await initApp();
+    localStorage.setItem("rd_orch_token", TOKEN);
+    document.getElementById("loginOverlay").classList.add("hidden");
+  } catch(e) {
+    document.getElementById("loginErr").innerText = "Token non valido.";
+  }
+}
+
+async function initApp() {
+  const data = await api("/api/state");
+  CFG = data.config;
+  MODELS = data.models;
+  document.getElementById("rdCurrentUsed").innerText = data.ramdisk_used_gb;
+  fillSettingsForm();
+  renderModels();
+  recalcMeters();
+}
+
+function renderModels() {
+  const cats = { coding: "", architect: "", embedding_triage: "" };
+  MODELS.forEach((m, idx) => {
+    const html = `<div class="model-item">
+      <label style="color:var(--text); display:flex; align-items:center; gap:8px; cursor:pointer; margin:0">
+        <input type="checkbox" style="width:auto" data-idx="${idx}" onchange="recalcMeters()">
+        <span>${m.id}</span>
+      </label>
+      <span class="badge">${m.size_gb} GB | VRAM ~${m.vram_est_gb} GB</span>
+    </div>`;
+    cats[m.category] += html;
+  });
+  for (const k in cats) {
+    document.getElementById("cat_" + k).innerHTML = cats[k] || "<small style='color:var(--muted)'>Nessun modello rilevato</small>";
+  }
+}
+
+function recalcMeters() {
+  let selRd = 0, selVram = 0;
+  document.querySelectorAll("input[type=checkbox][data-idx]:checked").forEach(cb => {
+    const m = MODELS[cb.dataset.idx];
+    selRd += m.size_gb;
+    selVram += m.vram_est_gb;
+  });
+  const maxRd = CFG.ramdisk_max_gb || 32;
+  const maxVram = CFG.gpu_vram_max_gb || 16;
+
+  document.getElementById("rdText").innerText = `${selRd.toFixed(2)} / ${maxRd} GB`;
+  const rdPct = Math.min(100, (selRd / maxRd) * 100);
+  const rdBar = document.getElementById("rdBar");
+  rdBar.style.width = rdPct + "%";
+  rdBar.style.background = rdPct > 90 ? "var(--red)" : (rdPct > 75 ? "var(--warn)" : "var(--green)");
+
+  document.getElementById("vramText").innerText = `${selVram.toFixed(2)} / ${maxVram} GB`;
+  const vPct = Math.min(100, (selVram / maxVram) * 100);
+  const vBar = document.getElementById("vramBar");
+  vBar.style.width = vPct + "%";
+  vBar.style.background = selVram > maxVram ? "var(--red)" : (vPct > 85 ? "var(--warn)" : "var(--green)");
+  document.getElementById("vramNote").innerText = selVram > maxVram
+    ? "⚠️ Supera la VRAM GPU: verrà usato offload su RAM/CPU."
+    : "Entra interamente in VRAM GPU (100% accelerazione).";
+}
+
+function fillSettingsForm() {
+  const u = CFG.unsloth || {}, a = CFG.agent || {};
+  document.getElementById("u_mode").value = u.mode || "pct";
+  document.getElementById("u_ctid").value = u.ctid || "";
+  document.getElementById("u_endpoint").value = u.endpoint_url || "";
+  document.getElementById("u_token").value = u.api_token || "";
+  document.getElementById("u_cache").value = u.hf_cache_host_path || "";
+  document.getElementById("u_cfgpath").value = u.config_path_in_ct || "";
+  document.getElementById("u_svc").value = u.service_name || "";
+  document.getElementById("u_ssh_host").value = u.ssh_host || "";
+  document.getElementById("u_ssh_port").value = u.ssh_port || 22;
+  document.getElementById("u_ssh_user").value = u.ssh_user || "root";
+  document.getElementById("u_ssh_pwd").value = u.ssh_password || "";
+
+  document.getElementById("a_name").value = a.name || "";
+  document.getElementById("a_ctid").value = a.ctid || "";
+  document.getElementById("a_endpoint").value = a.endpoint_url || "";
+  document.getElementById("a_token").value = a.api_token || "";
+  document.getElementById("a_ssh_host").value = a.ssh_host || "";
+  document.getElementById("a_ssh_port").value = a.ssh_port || 22;
+  document.getElementById("a_ssh_user").value = a.ssh_user || "root";
+  document.getElementById("a_ssh_pwd").value = a.ssh_password || "";
+
+  document.getElementById("rd_max").value = CFG.ramdisk_max_gb || 32;
+  document.getElementById("vram_max").value = CFG.gpu_vram_max_gb || 16;
+}
+
+async function saveSettings() {
+  CFG.ramdisk_max_gb = parseFloat(document.getElementById("rd_max").value);
+  CFG.gpu_vram_max_gb = parseFloat(document.getElementById("vram_max").value);
+  CFG.unsloth = {
+    mode: document.getElementById("u_mode").value,
+    ctid: document.getElementById("u_ctid").value,
+    endpoint_url: document.getElementById("u_endpoint").value,
+    api_token: document.getElementById("u_token").value,
+    hf_cache_host_path: document.getElementById("u_cache").value,
+    config_path_in_ct: document.getElementById("u_cfgpath").value,
+    service_name: document.getElementById("u_svc").value,
+    ssh_host: document.getElementById("u_ssh_host").value,
+    ssh_port: parseInt(document.getElementById("u_ssh_port").value),
+    ssh_user: document.getElementById("u_ssh_user").value,
+    ssh_password: document.getElementById("u_ssh_pwd").value
+  };
+  CFG.agent = {
+    name: document.getElementById("a_name").value,
+    ctid: document.getElementById("a_ctid").value,
+    endpoint_url: document.getElementById("a_endpoint").value,
+    api_token: document.getElementById("a_token").value,
+    ssh_host: document.getElementById("a_ssh_host").value,
+    ssh_port: parseInt(document.getElementById("a_ssh_port").value),
+    ssh_user: document.getElementById("a_ssh_user").value,
+    ssh_password: document.getElementById("a_ssh_pwd").value
+  };
+  await api("/api/config", "POST", CFG);
+  alert("Configurazione salvata!");
+  await initApp();
+  showTab("dash");
+}
+
+async function startOrchestration() {
+  const selected = [];
+  document.querySelectorAll("input[type=checkbox][data-idx]:checked").forEach(cb => {
+    selected.push(MODELS[cb.dataset.idx]);
+  });
+  if (selected.length === 0) {
+    alert("Seleziona almeno un modello prima di premere Start.");
+    return;
+  }
+  const logBox = document.getElementById("actionLog");
+  logBox.innerText = "Esecuzione in corso: copia modelli in RAMDisk, backup configurazione e riavvio Unsloth...";
+  const res = await api("/api/start", "POST", { models: selected });
+  logBox.innerText = (res.ok ? "✅ COMPLETATO:\n" : "❌ ERRORE:\n") + res.log;
+  await initApp();
+}
+
+if (TOKEN) {
+  initApp().then(() => document.getElementById("loginOverlay").classList.add("hidden")).catch(() => {});
+}
+</script>
+</body>
+</html>
+"""
+
+class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
+    def _check_auth(self):
+        cfg = load_config()
+        token = self.headers.get("X-Auth-Token", "")
+        if not token:
+            qs = parse_qs(urlparse(self.path).query)
+            token = qs.get("token", [""])[0]
+        return token == cfg.get("web_token")
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if not self._check_auth():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+
+        if parsed.path == "/api/state":
+            cfg = load_config()
+            models = discover_models(cfg)
+            rd_used = get_dir_size_gb(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
+            self._send_json(200, {"config": cfg, "models": models, "ramdisk_used_gb": rd_used})
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self._check_auth():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+        data = json.loads(raw)
+
+        if self.path == "/api/config":
+            save_config(data)
+            self._send_json(200, {"ok": True})
+        elif self.path == "/api/start":
+            ok, log = apply_ramdisk_start(data.get("models", []))
+            self._send_json(200, {"ok": ok, "log": log})
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+if __name__ == "__main__":
+    cfg = load_config()
+    port = int(cfg.get("web_port", 8192))
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.TCPServer(("0.0.0.0", port), OrchestratorHandler) as httpd:
+        print(f"RAMDisk Orchestrator in ascolto su porta {port}")
+        httpd.serve_forever()
+EOF
+chmod +x "${APP_DIR}/app.py"
+
+# 5. Crea i servizi systemd (Web UI + Ripristino al Boot)
+cat <<EOF > /etc/systemd/system/ramdisk-orchestrator.service
+[Unit]
+Description=Proxmox RAMDisk & Unsloth Web Orchestrator
+After=network.target mnt-ramdisk.mount ramdisk-init.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${APP_DIR}/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<EOF > /etc/systemd/system/unsloth-config-restore.service
+[Unit]
+Description=Ripristina configurazione originale Unsloth al riavvio
+Before=pve-guests.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 ${APP_DIR}/restore_orig.py
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now ramdisk-orchestrator.service
+systemctl enable unsloth-config-restore.service
+
+HOST_IP=$(hostname -I | awk '{print $1}')
+echo ""
+echo "=================================================================="
+echo " INSTALLAZIONE COMPLETATA CON SUCCESSO"
+echo "=================================================================="
+echo " URL Web UI : http://${HOST_IP}:${PORT}"
+echo " Web Token  : ${WEB_TOKEN}"
+echo " Config file: ${APP_DIR}/config.json"
+echo " Backup dir : ${BACKUP_DIR} (max 10 rotazioni + .orig al boot)"
+echo "=================================================================="
