@@ -1,4 +1,4 @@
-# Proxmox RAMDisk
+# Proxmox AI Workstation RAMDisk
 
 Questa configurazione crea e gestisce un **RAM disk (`tmpfs`) su `/mnt/ramdisk`** sull'host Proxmox VE per accelerare il caricamento dei modelli AI e le operazioni di lettura/scrittura sui file di progetto nei container LXC (come **Unsloth Studio** e agenti/workspace dedicati), senza alterare in modo permanente la configurazione standard di Unsloth per altri utenti o sessioni[cite: 4].
 
