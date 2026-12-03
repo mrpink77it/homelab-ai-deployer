@@ -32,4 +32,8 @@ Questa configurazione crea e gestisce un **RAM disk (`tmpfs`) su `/mnt/ramdisk`*
 * **Margine di memoria:** Non saturare tutta la RAM fisica dell'host con il `tmpfs`; lascia sempre margine libero per il sistema operativo Proxmox, i container LXC e l'eventuale offload/cache[cite: 4].
 * **Ripristino al riavvio:** Il servizio di ripristino riporta la configurazione di Unsloth allo stato originale al boot, così l'uso su RAM disk resta attivabile su richiesta tramite il pulsante **Start** dell'interfaccia web.
 
-# NON UTILIZZARE MAI QUESTA OPZIONE SE NON HAI UN UPS CHE TI PERMETTA DI SOPRAVVIVERE ALLA MORTE DELLA RETE ELETTRICA IN MODO INDEFINITO O SE NON HAI UNA PROCEDURA CHE INTERVENGA PER FERMARE L'AGENTE, ESEGUIRE IL SYNC DEL LAVORO E SPEGNERE L'HOST PROXMOX! UOMO AVVISATO MEZZO SALVATO :)
+# NON UTILIZZARE MAI QUESTA OPZIONE:
+- SE NON HAI UN UPS
+- SE NON HAI UNA PROCEDURA CHE RILEVI I DATI DALL'UPS E INTERVENGA PER FERMARE L'AGENTE, ESEGUIRE IL SYNC DEL LAVORO E SPEGNERE L'HOST
+
+# Se usi questa procedura, lo fai a tuo rischio e pericolo
