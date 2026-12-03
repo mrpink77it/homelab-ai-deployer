@@ -21,7 +21,6 @@ Questa configurazione crea e gestisce un **RAM disk (`tmpfs`) su `/mnt/ramdisk`*
 | `mount-ramdisk.sh` | Crea le sottodirectory `/mnt/ramdisk/models` e `/mnt/ramdisk/workspace` e imposta permessi/ownership (incluso l'offset UID per container LXC *unprivileged*). |
 | `ramdisk-init.service` | Unità `systemd` che esegue `mount-ramdisk.sh` dopo il mount di `/mnt/ramdisk`. |
 | `container_bind.txt` | Note/parametri di riferimento per i `bind-mount` (`mp0`/`mp1`) nei file `.conf` dei container LXC. |
-| `stage-ramdisk.sh` | Script di staging per copiare in `/mnt/ramdisk/models` i modelli selezionati dallo storage persistente. |
 | `sync.sh` | Script di sincronizzazione per salvare su storage persistente i dati di lavoro presenti in `/mnt/ramdisk`. |
 | `install-ramdisk-orchestrator.sh` | Installer che configura l'interfaccia web su `systemd` (porta `8192` o prima disponibile), l'autenticazione a token, la gestione backup (max 10) e il ripristino della configurazione originale al riavvio. |
 
@@ -32,3 +31,4 @@ Questa configurazione crea e gestisce un **RAM disk (`tmpfs`) su `/mnt/ramdisk`*
 * **Volatilità della RAM:** Tutto ciò che risiede su `/mnt/ramdisk` è in memoria volatile e va perso allo smontaggio o al riavvio del nodo se non sincronizzato su storage persistente[cite: 4].
 * **Margine di memoria:** Non saturare tutta la RAM fisica dell'host con il `tmpfs`; lascia sempre margine libero per il sistema operativo Proxmox, i container LXC e l'eventuale offload/cache[cite: 4].
 * **Ripristino al riavvio:** Il servizio di ripristino riporta la configurazione di Unsloth allo stato originale al boot, così l'uso su RAM disk resta attivabile su richiesta tramite il pulsante **Start** dell'interfaccia web.
+* 
