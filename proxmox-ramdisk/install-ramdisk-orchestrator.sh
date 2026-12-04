@@ -28,12 +28,13 @@ if [ ! -f "$CONFIG_FILE" ]; then
   "web_port": ${PORT},
   "web_token": "${WEB_TOKEN}",
   "ramdisk_models_dir": "/mnt/ramdisk/models",
-  "ramdisk_max_gb": 32,
+  "ramdisk_max_gb": 40,
   "gpu_vram_max_gb": 16,
   "unsloth": {
     "mode": "pct",
     "ctid": "107",
     "endpoint_url": "http://192.168.1.217:8888/v1",
+    "vram_endpoint_url": "",
     "api_token": "sk-unsloth-local",
     "hf_cache_host_path": "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub",
     "config_path_in_ct": "/opt/unsloth_data/config.yaml",
@@ -114,12 +115,13 @@ import http.server
 import socketserver
 import json
 import os
+import re
 import glob
 import shutil
 import subprocess
 import urllib.request
 from datetime import datetime
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urljoin
 
 APP_DIR = "/opt/ramdisk-orchestrator"
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
@@ -150,6 +152,340 @@ def get_dir_size_gb(path):
             except OSError:
                 pass
     return round(total / (1024**3), 2)
+
+def get_ramdisk_stats(cfg):
+    fallback_max = float(cfg.get("ramdisk_max_gb", 40) or 40)
+    rd_models_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
+    mount_candidate = "/mnt/ramdisk" if os.path.ismount("/mnt/ramdisk") else (
+        rd_models_dir if os.path.exists(rd_models_dir) else (
+            os.path.dirname(rd_models_dir) if os.path.exists(os.path.dirname(rd_models_dir)) else ""
+        )
+    )
+    used_gb = get_dir_size_gb(rd_models_dir)
+    if mount_candidate and os.path.exists(mount_candidate):
+        try:
+            st = os.statvfs(mount_candidate)
+            total_bytes = st.f_blocks * st.f_frsize
+            free_bytes = st.f_bfree * st.f_frsize
+            if total_bytes > 0:
+                total_gb = round(total_bytes / (1024**3), 2)
+                fs_used_gb = round((total_bytes - free_bytes) / (1024**3), 2)
+                return {
+                    "max_gb": total_gb,
+                    "used_gb": max(used_gb, fs_used_gb),
+                    "source": f"statvfs ({mount_candidate})"
+                }
+        except OSError:
+            pass
+    return {
+        "max_gb": fallback_max,
+        "used_gb": used_gb,
+        "source": "config"
+    }
+
+def is_amd_gt_rx6000(gpu_name):
+    low = (gpu_name or "").lower()
+    if any(legacy in low for legacy in [
+        "rx 4", "rx4", "rx 5", "rx5", "vega", "polaris", "radeon hd",
+        "r5 ", "r7 ", "r9 ", "fury", "nano"
+    ]):
+        return False
+    if any(modern in low for modern in [
+        "instinct", "mi100", "mi200", "mi210", "mi250", "mi300",
+        "radeon pro w6", "radeon pro w7", "radeon pro v620", "radeon pro v710"
+    ]):
+        return True
+    for m in re.finditer(r"(?:rx\s*|radeon\s+rx\s*)(\d{4})", low):
+        try:
+            if int(m.group(1)) >= 6000:
+                return True
+        except ValueError:
+            pass
+    return False
+
+def _parse_vram_from_payload(data):
+    total_gb = 0.0
+    free_gb = None
+    found = False
+
+    def walk(obj):
+        nonlocal total_gb, free_gb, found
+        if isinstance(obj, dict):
+            # Cerca campi tipici in MB o byte o GB
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                    if any(x in kl for x in ["vram_total_mb", "total_vram_mb", "gpu_memory_total_mb", "memory_total_mb"]):
+                        total_gb = max(total_gb, float(v) / 1024.0)
+                        found = True
+                    elif any(x in kl for x in ["vram_total_gb", "total_vram_gb", "vram_gb", "gpu_vram_gb"]):
+                        total_gb = max(total_gb, float(v))
+                        found = True
+                    elif any(x in kl for x in ["vram_total_bytes", "total_vram_bytes", "memory_total_bytes"]):
+                        total_gb = max(total_gb, float(v) / (1024**3))
+                        found = True
+                    elif any(x in kl for x in ["vram_free_gb", "free_vram_gb", "available_vram_gb"]):
+                        free_gb = float(v)
+                    elif any(x in kl for x in ["vram_free_mb", "free_vram_mb", "available_vram_mb"]):
+                        free_gb = float(v) / 1024.0
+                    elif any(x in kl for x in ["vram_free_bytes", "free_vram_bytes", "available_vram_bytes"]):
+                        free_gb = float(v) / (1024**3)
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            gpu_sum_gb = 0.0
+            gpu_items = 0
+            for item in obj:
+                if isinstance(item, dict):
+                    val_gb = 0.0
+                    for k, v in item.items():
+                        kl = str(k).lower()
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                            if "vram_gb" in kl or "memory_gb" in kl:
+                                val_gb = max(val_gb, float(v))
+                            elif "vram_mb" in kl or "memory_mb" in kl or "total_mb" in kl:
+                                val_gb = max(val_gb, float(v) / 1024.0)
+                            elif "vram_bytes" in kl or "memory_bytes" in kl or "total_bytes" in kl:
+                                val_gb = max(val_gb, float(v) / (1024**3))
+                    if val_gb > 0:
+                        gpu_sum_gb += val_gb
+                        gpu_items += 1
+                walk(item)
+            if gpu_items > 0 and gpu_sum_gb > total_gb:
+                total_gb = gpu_sum_gb
+                found = True
+
+    walk(data)
+    return (round(total_gb, 2), round(free_gb, 2) if free_gb is not None else None) if found else None
+
+def _parse_vram_from_prometheus(text):
+    # Somma metriche tipo vram_total_bytes / gpu_memory_total_bytes
+    totals = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        low = line.lower()
+        if ("vram" in low or "gpu_mem" in low) and ("total" in low or "bytes" in low or "mb" in low):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    val = float(parts[-1])
+                    if val > 0:
+                        if "mb" in low:
+                            totals.append(val / 1024.0)
+                        elif "gb" in low:
+                            totals.append(val)
+                        else:
+                            totals.append(val / (1024**3))
+                except ValueError:
+                    pass
+    if totals:
+        return round(sum(totals), 2)
+    return None
+
+def query_endpoint_vram(u_cfg):
+    endpoint = (u_cfg.get("endpoint_url") or "").strip()
+    custom_vram_url = (u_cfg.get("vram_endpoint_url") or "").strip()
+    token = (u_cfg.get("api_token") or "").strip()
+    headers = {"Accept": "application/json, text/plain;q=0.9, */*;q=0.5"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    candidates = []
+    if custom_vram_url:
+        candidates.append(custom_vram_url)
+    if endpoint:
+        base = endpoint if endpoint.endswith("/") else endpoint + "/"
+        # Rimuove /v1 finale per provare anche rotte root del server
+        root_url = re.sub(r"/v1/?$", "/", base)
+        for rel in ["vram", "v1/gpu", "v1/system", "system", "health", "metrics", "v1/metrics", "models", "v1/models"]:
+            u_cand = urljoin(base, rel)
+            if u_cand not in candidates:
+                candidates.append(u_cand)
+            u_root = urljoin(root_url, rel)
+            if u_root not in candidates:
+                candidates.append(u_root)
+
+    for url in candidates:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore").strip()
+                if not raw:
+                    continue
+                if raw.startswith("{") or raw.startswith("["):
+                    parsed = json.loads(raw)
+                    res = _parse_vram_from_payload(parsed)
+                    if res and res[0] > 0:
+                        return {
+                            "max_gb": res[0],
+                            "free_gb": res[1],
+                            "source": f"endpoint ({urlparse(url).path or '/'})"
+                        }
+                else:
+                    prom_gb = _parse_vram_from_prometheus(raw)
+                    if prom_gb and prom_gb > 0:
+                        return {
+                            "max_gb": prom_gb,
+                            "free_gb": None,
+                            "source": f"endpoint ({urlparse(url).path or '/'})"
+                        }
+        except Exception:
+            continue
+    return None
+
+def _run_shell_on_target(u_cfg, shell_cmd):
+    mode = u_cfg.get("mode", "pct")
+    if mode == "pct":
+        ctid = str(u_cfg.get("ctid", "")).strip()
+        if not ctid:
+            return None
+        r = subprocess.run(["pct", "exec", ctid, "--", "sh", "-c", shell_cmd], capture_output=True, text=True, timeout=4)
+        return r.stdout if r.returncode == 0 else None
+    elif mode == "ssh":
+        host = (u_cfg.get("ssh_host") or "").strip()
+        if not host:
+            return None
+        port = str(u_cfg.get("ssh_port", 22))
+        user = u_cfg.get("ssh_user", "root")
+        pwd = u_cfg.get("ssh_password", "")
+        ssh_base = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=2", "-p", port, f"{user}@{host}"]
+        if pwd and shutil.which("sshpass"):
+            ssh_base = ["sshpass", "-p", pwd] + ssh_base
+        r = subprocess.run(ssh_base + [shell_cmd], capture_output=True, text=True, timeout=5)
+        return r.stdout if r.returncode == 0 else None
+    else:
+        r = subprocess.run(["sh", "-c", shell_cmd], capture_output=True, text=True, timeout=4)
+        return r.stdout if r.returncode == 0 else None
+
+def detect_gpu_vram_from_runner(runner_fn, label_prefix):
+    # 1. CUDA (somma di tutte le GPU NVIDIA)
+    out_cuda = runner_fn("nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null")
+    if out_cuda:
+        total_mb = 0.0
+        free_mb = 0.0
+        count = 0
+        for line in out_cuda.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if parts and parts[0]:
+                try:
+                    total_mb += float(parts[0])
+                    count += 1
+                    if len(parts) > 1 and parts[1]:
+                        free_mb += float(parts[1])
+                except ValueError:
+                    pass
+        if count > 0 and total_mb > 0:
+            return {
+                "max_gb": round(total_mb / 1024.0, 2),
+                "free_gb": round(free_mb / 1024.0, 2) if free_mb > 0 else None,
+                "source": f"cuda ({count}x GPU, {label_prefix})"
+            }
+
+    # 2. ROCm (somma GPU AMD > RX 6000 tramite sysfs / rocm-smi)
+    sysfs_probe = """
+for dev in /sys/class/drm/card[0-9]*/device; do
+  [ -f "$dev/mem_info_vram_total" ] || continue
+  vram_b=$(cat "$dev/mem_info_vram_total" 2>/dev/null || echo 0)
+  uevent_txt=$(cat "$dev/uevent" 2>/dev/null || true)
+  modalias_txt=$(cat "$dev/modalias" 2>/dev/null || true)
+  pci_id=$(lspci -n -s "$(basename "$(readlink -f "$dev")")" 2>/dev/null | awk '{print $3}')
+  pci_desc=$(lspci -s "$(basename "$(readlink -f "$dev")")" 2>/dev/null || true)
+  echo "VRAM_BYTES=$vram_b | PCI=$pci_id | DESC=$pci_desc $uevent_txt $modalias_txt"
+done
+"""
+    out_rocm = runner_fn(sysfs_probe)
+    if out_rocm and "VRAM_BYTES=" in out_rocm:
+        rocm_bytes = 0
+        rocm_count = 0
+        for line in out_rocm.splitlines():
+            if not line.startswith("VRAM_BYTES="):
+                continue
+            m_b = re.search(r"VRAM_BYTES=(\d+)", line)
+            m_d = re.search(r"DESC=(.*)$", line)
+            b_val = int(m_b.group(1)) if m_b else 0
+            desc_val = m_d.group(1) if m_d else ""
+            if b_val > 0 and is_amd_gt_rx6000(desc_val):
+                rocm_bytes += b_val
+                rocm_count += 1
+        if rocm_count > 0 and rocm_bytes > 0:
+            return {
+                "max_gb": round(rocm_bytes / (1024**3), 2),
+                "free_gb": None,
+                "source": f"rocm >RX6000 ({rocm_count}x GPU, {label_prefix})"
+            }
+
+    # 3. Vulkan (somma heap DEVICE_LOCAL su schede Vulkan distinte)
+    out_vk = runner_fn("vulkaninfo --summary 2>/dev/null || vulkaninfo 2>/dev/null | head -n 250")
+    if out_vk:
+        devices = []
+        current_name = ""
+        for line in out_vk.splitlines():
+            s = line.strip()
+            m_dev = re.search(r"deviceName\s*=\s*(.+)", s)
+            if m_dev:
+                current_name = m_dev.group(1).strip()
+                continue
+            m_heap = re.search(r"(?:heapSize|size)\s*=\s*0x([0-9a-fA-F]+)\s*\(([^)]+)\)", s)
+            if m_heap and current_name:
+                val_str = m_heap.group(2).upper()
+                gb_val = 0.0
+                if "GIB" in val_str or "GB" in val_str:
+                    num = re.search(r"([0-9.]+)", val_str)
+                    if num:
+                        gb_val = float(num.group(1))
+                elif "MIB" in val_str or "MB" in val_str:
+                    num = re.search(r"([0-9.]+)", val_str)
+                    if num:
+                        gb_val = float(num.group(1)) / 1024.0
+                if gb_val >= 1.0:
+                    devices.append((current_name, gb_val))
+                    current_name = ""
+        if devices:
+            # Deduplica per nome dispositivo mantenendo la heap locale maggiore per GPU
+            per_gpu = {}
+            for d_name, d_gb in devices:
+                per_gpu[d_name] = max(per_gpu.get(d_name, 0.0), d_gb)
+            vk_total = round(sum(per_gpu.values()), 2)
+            if vk_total > 0:
+                return {
+                    "max_gb": vk_total,
+                    "free_gb": None,
+                    "source": f"vulkan ({len(per_gpu)}x GPU, {label_prefix})"
+                }
+
+    return None
+
+def get_vram_stats(cfg):
+    u = cfg.get("unsloth", {})
+    fallback_max = float(cfg.get("gpu_vram_max_gb", 16) or 16)
+
+    # 1. Prova prima sull'endpoint HTTP
+    ep_res = query_endpoint_vram(u)
+    if ep_res:
+        return ep_res
+
+    # 2. Prova sul target remoto (pct / ssh)
+    remote_res = detect_gpu_vram_from_runner(lambda cmd: _run_shell_on_target(u, cmd), u.get("mode", "pct"))
+    if remote_res:
+        return remote_res
+
+    # 3. Prova sull'host locale
+    local_res = detect_gpu_vram_from_runner(
+        lambda cmd: subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=4).stdout
+        if subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=4).returncode == 0 else None,
+        "host"
+    )
+    if local_res:
+        return local_res
+
+    # 4. Fallback manuale in config.json
+    return {
+        "max_gb": fallback_max,
+        "free_gb": None,
+        "source": "config"
+    }
 
 def classify_model(name):
     n = name.lower()
@@ -422,15 +758,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="card">
         <div style="display:flex; justify-content:space-between">
           <strong>Impatto RAMDisk (/mnt/ramdisk)</strong>
-          <span id="rdText">0.00 / 32 GB</span>
+          <span id="rdText">0.00 / 40.00 GB</span>
         </div>
         <div class="bar-bg"><div id="rdBar" class="bar-fill"></div></div>
-        <small style="color:var(--muted)">Attualmente occupato su disco RAM: <span id="rdCurrentUsed">0</span> GB</small>
+        <small id="rdSource" style="color:var(--muted)">Occupato su RAMDisk: 0 GB</small>
       </div>
       <div class="card">
         <div style="display:flex; justify-content:space-between">
           <strong>Stima Occupazione GPU (VRAM)</strong>
-          <span id="vramText">0.00 / 16 GB</span>
+          <span id="vramText">0.00 / 16.00 GB</span>
         </div>
         <div class="bar-bg"><div id="vramBar" class="bar-fill"></div></div>
         <small id="vramNote" style="color:var(--muted)">Include peso modello + stima KV Cache (~18%).</small>
@@ -472,6 +808,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
           <div><label>CTID Container LXC</label><input id="u_ctid" placeholder="107"></div>
           <div><label>Endpoint API URL (IP:Porta)</label><input id="u_endpoint" placeholder="http://192.168.1.217:8888/v1"></div>
+          <div><label>Endpoint VRAM / Telemetria (opz.)</label><input id="u_vram_endpoint" placeholder="auto"></div>
           <div><label>API Token Unsloth</label><input type="password" id="u_token"></div>
           <div><label>Path Cache HF su Host</label><input id="u_cache"></div>
           <div><label>Path File Config nel Container</label><input id="u_cfgpath"></div>
@@ -494,8 +831,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div><label>SSH Porta Agente</label><input id="a_ssh_port" type="number" value="22"></div>
           <div><label>SSH Utente Agente</label><input id="a_ssh_user" value="root"></div>
           <div><label>SSH Password Agente</label><input type="password" id="a_ssh_pwd"></div>
-          <div><label>Capacità Max RAMDisk (GB)</label><input id="rd_max" type="number" value="32"></div>
-          <div><label>VRAM Scheda Video (GB)</label><input id="vram_max" type="number" value="16"></div>
+          <div><label>Fallback Max RAMDisk (GB)</label><input id="rd_max" type="number" value="40"></div>
+          <div><label>Fallback VRAM Scheda Video (GB)</label><input id="vram_max" type="number" value="16"></div>
         </div>
         <button class="btn-save" style="margin-top:16px; width:100%" onclick="saveSettings()">💾 Salva Configurazione</button>
       </div>
@@ -507,6 +844,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 let TOKEN = localStorage.getItem("rd_orch_token") || "";
 let MODELS = [];
 let CFG = {};
+let LIVE_RD = { max_gb: 40, used_gb: 0, source: "config" };
+let LIVE_VRAM = { max_gb: 16, free_gb: null, source: "config" };
 
 function showTab(t) {
   document.getElementById("dashView").classList.toggle("hidden", t !== "dash");
@@ -541,7 +880,8 @@ async function initApp() {
   const data = await api("/api/state");
   CFG = data.config;
   MODELS = data.models;
-  document.getElementById("rdCurrentUsed").innerText = data.ramdisk_used_gb;
+  LIVE_RD = data.ramdisk || { max_gb: CFG.ramdisk_max_gb || 40, used_gb: data.ramdisk_used_gb || 0, source: "config" };
+  LIVE_VRAM = data.vram || { max_gb: CFG.gpu_vram_max_gb || 16, free_gb: null, source: "config" };
   fillSettingsForm();
   renderModels();
   recalcMeters();
@@ -571,23 +911,29 @@ function recalcMeters() {
     selRd += m.size_gb;
     selVram += m.vram_est_gb;
   });
-  const maxRd = CFG.ramdisk_max_gb || 32;
-  const maxVram = CFG.gpu_vram_max_gb || 16;
+  const maxRd = LIVE_RD.max_gb || CFG.ramdisk_max_gb || 40;
+  const usedRd = LIVE_RD.used_gb || 0;
+  const maxVram = LIVE_VRAM.max_gb || CFG.gpu_vram_max_gb || 16;
 
-  document.getElementById("rdText").innerText = `${selRd.toFixed(2)} / ${maxRd} GB`;
-  const rdPct = Math.min(100, (selRd / maxRd) * 100);
+  document.getElementById("rdText").innerText = `${selRd.toFixed(2)} / ${maxRd.toFixed(2)} GB`;
+  const rdPct = Math.min(100, ((usedRd + selRd) / maxRd) * 100);
   const rdBar = document.getElementById("rdBar");
   rdBar.style.width = rdPct + "%";
   rdBar.style.background = rdPct > 90 ? "var(--red)" : (rdPct > 75 ? "var(--warn)" : "var(--green)");
+  document.getElementById("rdSource").innerText = `Occupato su RAMDisk: ${usedRd.toFixed(2)} GB • Fonte: ${LIVE_RD.source}`;
 
-  document.getElementById("vramText").innerText = `${selVram.toFixed(2)} / ${maxVram} GB`;
+  document.getElementById("vramText").innerText = `${selVram.toFixed(2)} / ${maxVram.toFixed(2)} GB`;
   const vPct = Math.min(100, (selVram / maxVram) * 100);
   const vBar = document.getElementById("vramBar");
   vBar.style.width = vPct + "%";
   vBar.style.background = selVram > maxVram ? "var(--red)" : (vPct > 85 ? "var(--warn)" : "var(--green)");
-  document.getElementById("vramNote").innerText = selVram > maxVram
+  const freeInfo = (LIVE_VRAM.free_gb !== null && LIVE_VRAM.free_gb !== undefined)
+    ? ` • Libera: ${Number(LIVE_VRAM.free_gb).toFixed(2)} GB`
+    : "";
+  const offloadTxt = selVram > maxVram
     ? "⚠️ Supera la VRAM GPU: verrà usato offload su RAM/CPU."
     : "Entra interamente in VRAM GPU (100% accelerazione).";
+  document.getElementById("vramNote").innerText = `${offloadTxt} (${LIVE_VRAM.source}${freeInfo})`;
 }
 
 function fillSettingsForm() {
@@ -595,6 +941,7 @@ function fillSettingsForm() {
   document.getElementById("u_mode").value = u.mode || "pct";
   document.getElementById("u_ctid").value = u.ctid || "";
   document.getElementById("u_endpoint").value = u.endpoint_url || "";
+  document.getElementById("u_vram_endpoint").value = u.vram_endpoint_url || "";
   document.getElementById("u_token").value = u.api_token || "";
   document.getElementById("u_cache").value = u.hf_cache_host_path || "";
   document.getElementById("u_cfgpath").value = u.config_path_in_ct || "";
@@ -613,7 +960,7 @@ function fillSettingsForm() {
   document.getElementById("a_ssh_user").value = a.ssh_user || "root";
   document.getElementById("a_ssh_pwd").value = a.ssh_password || "";
 
-  document.getElementById("rd_max").value = CFG.ramdisk_max_gb || 32;
+  document.getElementById("rd_max").value = CFG.ramdisk_max_gb || 40;
   document.getElementById("vram_max").value = CFG.gpu_vram_max_gb || 16;
 }
 
@@ -624,6 +971,7 @@ async function saveSettings() {
     mode: document.getElementById("u_mode").value,
     ctid: document.getElementById("u_ctid").value,
     endpoint_url: document.getElementById("u_endpoint").value,
+    vram_endpoint_url: document.getElementById("u_vram_endpoint").value,
     api_token: document.getElementById("u_token").value,
     hf_cache_host_path: document.getElementById("u_cache").value,
     config_path_in_ct: document.getElementById("u_cfgpath").value,
@@ -708,8 +1056,15 @@ class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/state":
             cfg = load_config()
             models = discover_models(cfg)
-            rd_used = get_dir_size_gb(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
-            self._send_json(200, {"config": cfg, "models": models, "ramdisk_used_gb": rd_used})
+            rd_stats = get_ramdisk_stats(cfg)
+            vram_stats = get_vram_stats(cfg)
+            self._send_json(200, {
+                "config": cfg,
+                "models": models,
+                "ramdisk_used_gb": rd_stats["used_gb"],
+                "ramdisk": rd_stats,
+                "vram": vram_stats
+            })
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -818,7 +1173,7 @@ echo "=================================================================="
 if [ "$IS_NEW_INSTALL" = true ]; then
     echo " INSTALLAZIONE COMPLETATA CON SUCCESSO"
 else
-    echo " AGGIORNAMENTO APPLICATIVO COMPLETATO"
+    echo " AGGIORNAMENTO APPLICATIVO COMPLETATO (CONFIG PRESERVATA)"
 fi
 echo "=================================================================="
 echo " URL Web UI : http://${HOST_IP}:${PORT}"
