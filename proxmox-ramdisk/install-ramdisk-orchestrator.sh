@@ -117,6 +117,7 @@ import json
 import os
 import re
 import glob
+import time
 import shutil
 import subprocess
 import urllib.request
@@ -170,9 +171,12 @@ def get_ramdisk_stats(cfg):
             if total_bytes > 0:
                 total_gb = round(total_bytes / (1024**3), 2)
                 fs_used_gb = round((total_bytes - free_bytes) / (1024**3), 2)
+                actual_used = max(used_gb, fs_used_gb)
+                free_gb = round(max(0.0, total_gb - actual_used), 2)
                 return {
                     "max_gb": total_gb,
-                    "used_gb": max(used_gb, fs_used_gb),
+                    "used_gb": actual_used,
+                    "free_gb": free_gb,
                     "source": f"statvfs ({mount_candidate})"
                 }
         except OSError:
@@ -180,7 +184,59 @@ def get_ramdisk_stats(cfg):
     return {
         "max_gb": fallback_max,
         "used_gb": used_gb,
+        "free_gb": round(max(0.0, fallback_max - used_gb), 2),
         "source": "config"
+    }
+
+def get_cpu_usage_percent():
+    def read_cpu():
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("cpu "):
+                        parts = [float(x) for x in line.split()[1:]]
+                        idle = parts[3] + (parts[4] if len(parts) > 4 else 0.0)
+                        total = sum(parts)
+                        return total, idle
+        except OSError:
+            pass
+        return None
+
+    s1 = read_cpu()
+    if not s1:
+        return 0.0
+    time.sleep(0.12)
+    s2 = read_cpu()
+    if not s2:
+        return 0.0
+    dt = s2[0] - s1[0]
+    di = s2[1] - s1[1]
+    if dt <= 0:
+        return 0.0
+    pct = max(0.0, min(100.0, ((dt - di) / dt) * 100.0))
+    return round(pct, 1)
+
+def get_system_ram_stats():
+    mem_total_kb = 0.0
+    mem_avail_kb = 0.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = float(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail_kb = float(line.split()[1])
+    except OSError:
+        pass
+    total_gb = round(mem_total_kb / (1024**2), 2) if mem_total_kb > 0 else 0.0
+    avail_gb = round(mem_avail_kb / (1024**2), 2) if mem_avail_kb > 0 else 0.0
+    used_gb = round(max(0.0, total_gb - avail_gb), 2) if total_gb > 0 else 0.0
+    pct = round((used_gb / total_gb) * 100.0, 1) if total_gb > 0 else 0.0
+    return {
+        "total_gb": total_gb,
+        "used_gb": used_gb,
+        "available_gb": avail_gb,
+        "used_percent": pct
     }
 
 def is_amd_gt_rx6000(gpu_name):
@@ -211,7 +267,6 @@ def _parse_vram_from_payload(data):
     def walk(obj):
         nonlocal total_gb, free_gb, found
         if isinstance(obj, dict):
-            # Cerca campi tipici in MB o byte o GB
             for k, v in obj.items():
                 kl = str(k).lower()
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
@@ -259,7 +314,6 @@ def _parse_vram_from_payload(data):
     return (round(total_gb, 2), round(free_gb, 2) if free_gb is not None else None) if found else None
 
 def _parse_vram_from_prometheus(text):
-    # Somma metriche tipo vram_total_bytes / gpu_memory_total_bytes
     totals = []
     for line in text.splitlines():
         line = line.strip()
@@ -297,7 +351,6 @@ def query_endpoint_vram(u_cfg):
         candidates.append(custom_vram_url)
     if endpoint:
         base = endpoint if endpoint.endswith("/") else endpoint + "/"
-        # Rimuove /v1 finale per provare anche rotte root del server
         root_url = re.sub(r"/v1/?$", "/", base)
         for rel in ["vram", "v1/gpu", "v1/system", "system", "health", "metrics", "v1/metrics", "models", "v1/models"]:
             u_cand = urljoin(base, rel)
@@ -335,156 +388,190 @@ def query_endpoint_vram(u_cfg):
             continue
     return None
 
-def _run_shell_on_target(u_cfg, shell_cmd):
-    mode = u_cfg.get("mode", "pct")
-    if mode == "pct":
-        ctid = str(u_cfg.get("ctid", "")).strip()
-        if not ctid:
-            return None
-        r = subprocess.run(["pct", "exec", ctid, "--", "sh", "-c", shell_cmd], capture_output=True, text=True, timeout=4)
-        return r.stdout if r.returncode == 0 else None
-    elif mode == "ssh":
-        host = (u_cfg.get("ssh_host") or "").strip()
-        if not host:
-            return None
-        port = str(u_cfg.get("ssh_port", 22))
-        user = u_cfg.get("ssh_user", "root")
-        pwd = u_cfg.get("ssh_password", "")
-        ssh_base = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=2", "-p", port, f"{user}@{host}"]
-        if pwd and shutil.which("sshpass"):
-            ssh_base = ["sshpass", "-p", pwd] + ssh_base
-        r = subprocess.run(ssh_base + [shell_cmd], capture_output=True, text=True, timeout=5)
-        return r.stdout if r.returncode == 0 else None
-    else:
-        r = subprocess.run(["sh", "-c", shell_cmd], capture_output=True, text=True, timeout=4)
-        return r.stdout if r.returncode == 0 else None
+def collect_host_gpu_metrics():
+    gpus = []
+    sources_used = set()
 
-def detect_gpu_vram_from_runner(runner_fn, label_prefix):
-    # 1. CUDA (somma di tutte le GPU NVIDIA)
-    out_cuda = runner_fn("nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null")
-    if out_cuda:
-        total_mb = 0.0
-        free_mb = 0.0
-        count = 0
-        for line in out_cuda.strip().splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if parts and parts[0]:
-                try:
-                    total_mb += float(parts[0])
-                    count += 1
-                    if len(parts) > 1 and parts[1]:
-                        free_mb += float(parts[1])
-                except ValueError:
-                    pass
-        if count > 0 and total_mb > 0:
-            return {
-                "max_gb": round(total_mb / 1024.0, 2),
-                "free_gb": round(free_mb / 1024.0, 2) if free_mb > 0 else None,
-                "source": f"cuda ({count}x GPU, {label_prefix})"
-            }
-
-    # 2. ROCm (somma GPU AMD > RX 6000 tramite sysfs / rocm-smi)
-    sysfs_probe = """
-for dev in /sys/class/drm/card[0-9]*/device; do
-  [ -f "$dev/mem_info_vram_total" ] || continue
-  vram_b=$(cat "$dev/mem_info_vram_total" 2>/dev/null || echo 0)
-  uevent_txt=$(cat "$dev/uevent" 2>/dev/null || true)
-  modalias_txt=$(cat "$dev/modalias" 2>/dev/null || true)
-  pci_id=$(lspci -n -s "$(basename "$(readlink -f "$dev")")" 2>/dev/null | awk '{print $3}')
-  pci_desc=$(lspci -s "$(basename "$(readlink -f "$dev")")" 2>/dev/null || true)
-  echo "VRAM_BYTES=$vram_b | PCI=$pci_id | DESC=$pci_desc $uevent_txt $modalias_txt"
-done
-"""
-    out_rocm = runner_fn(sysfs_probe)
-    if out_rocm and "VRAM_BYTES=" in out_rocm:
-        rocm_bytes = 0
-        rocm_count = 0
-        for line in out_rocm.splitlines():
-            if not line.startswith("VRAM_BYTES="):
+    # 1. DRM / sysfs su host (escludendo card*-DP-*, card*-HDMI-*, ecc.)
+    for entry in sorted(os.listdir("/sys/class/drm") if os.path.exists("/sys/class/drm") else []):
+        if not re.match(r"^card\d+$", entry):
+            continue
+        dev_dir = os.path.join("/sys/class/drm", entry, "device")
+        tot_path = os.path.join(dev_dir, "mem_info_vram_total")
+        if not os.path.isfile(tot_path):
+            continue
+        try:
+            with open(tot_path, "r", encoding="utf-8") as f:
+                tot_bytes = int(f.read().strip() or "0")
+            if tot_bytes <= 0:
                 continue
-            m_b = re.search(r"VRAM_BYTES=(\d+)", line)
-            m_d = re.search(r"DESC=(.*)$", line)
-            b_val = int(m_b.group(1)) if m_b else 0
-            desc_val = m_d.group(1) if m_d else ""
-            if b_val > 0 and is_amd_gt_rx6000(desc_val):
-                rocm_bytes += b_val
-                rocm_count += 1
-        if rocm_count > 0 and rocm_bytes > 0:
-            return {
-                "max_gb": round(rocm_bytes / (1024**3), 2),
-                "free_gb": None,
-                "source": f"rocm >RX6000 ({rocm_count}x GPU, {label_prefix})"
-            }
+            used_bytes = 0
+            used_path = os.path.join(dev_dir, "mem_info_vram_used")
+            if os.path.isfile(used_path):
+                with open(used_path, "r", encoding="utf-8") as f:
+                    used_bytes = int(f.read().strip() or "0")
 
-    # 3. Vulkan (somma heap DEVICE_LOCAL su schede Vulkan distinte)
-    out_vk = runner_fn("vulkaninfo --summary 2>/dev/null || vulkaninfo 2>/dev/null | head -n 250")
-    if out_vk:
-        devices = []
-        current_name = ""
-        for line in out_vk.splitlines():
-            s = line.strip()
-            m_dev = re.search(r"deviceName\s*=\s*(.+)", s)
-            if m_dev:
-                current_name = m_dev.group(1).strip()
+            busy_pct = None
+            busy_path = os.path.join(dev_dir, "gpu_busy_percent")
+            if os.path.isfile(busy_path):
+                with open(busy_path, "r", encoding="utf-8") as f:
+                    val_s = f.read().strip()
+                    if val_s:
+                        busy_pct = float(val_s)
+
+            desc = ""
+            try:
+                real_dev = os.path.realpath(dev_dir)
+                bdf = os.path.basename(real_dev)
+                lspci_out = subprocess.run(["lspci", "-s", bdf], capture_output=True, text=True, timeout=2).stdout.strip()
+                desc = lspci_out
+            except Exception:
+                pass
+            if not desc:
+                uevent_p = os.path.join(dev_dir, "uevent")
+                if os.path.isfile(uevent_p):
+                    with open(uevent_p, "r", encoding="utf-8", errors="ignore") as f:
+                        desc = f.read()
+
+            # Filtra AMD serie > RX 6000 se identificabile come AMD/Radeon
+            is_amd_like = any(t in desc.lower() for t in ["amd", "ati", "radeon", "instinct"])
+            if is_amd_like and not is_amd_gt_rx6000(desc):
                 continue
-            m_heap = re.search(r"(?:heapSize|size)\s*=\s*0x([0-9a-fA-F]+)\s*\(([^)]+)\)", s)
-            if m_heap and current_name:
-                val_str = m_heap.group(2).upper()
-                gb_val = 0.0
-                if "GIB" in val_str or "GB" in val_str:
-                    num = re.search(r"([0-9.]+)", val_str)
-                    if num:
-                        gb_val = float(num.group(1))
-                elif "MIB" in val_str or "MB" in val_str:
-                    num = re.search(r"([0-9.]+)", val_str)
-                    if num:
-                        gb_val = float(num.group(1)) / 1024.0
-                if gb_val >= 1.0:
-                    devices.append((current_name, gb_val))
-                    current_name = ""
-        if devices:
-            # Deduplica per nome dispositivo mantenendo la heap locale maggiore per GPU
-            per_gpu = {}
-            for d_name, d_gb in devices:
-                per_gpu[d_name] = max(per_gpu.get(d_name, 0.0), d_gb)
-            vk_total = round(sum(per_gpu.values()), 2)
-            if vk_total > 0:
-                return {
-                    "max_gb": vk_total,
-                    "free_gb": None,
-                    "source": f"vulkan ({len(per_gpu)}x GPU, {label_prefix})"
-                }
 
-    return None
+            tot_gb = round(tot_bytes / (1024**3), 2)
+            used_gb = round(used_bytes / (1024**3), 2)
+            name = desc.split(":", 2)[-1].strip() if ":" in desc else f"DRM {entry}"
+            gpus.append({
+                "name": name or entry,
+                "backend": "sysfs/amdgpu",
+                "total_gb": tot_gb,
+                "used_gb": used_gb,
+                "busy_percent": busy_pct
+            })
+            sources_used.add("sysfs/amdgpu")
+        except Exception:
+            continue
 
-def get_vram_stats(cfg):
+    # 2. NVIDIA tramite nvidia-smi
+    try:
+        r_nv = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2.5
+        )
+        if r_nv.returncode == 0 and r_nv.stdout.strip():
+            for line in r_nv.stdout.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 3:
+                    g_name = parts[0]
+                    tot_mb = float(parts[1])
+                    used_mb = float(parts[2])
+                    busy_val = float(parts[3]) if len(parts) > 3 and parts[3].replace(".", "", 1).isdigit() else None
+                    # Evita doppio conteggio se già presente con stesso nome/taglia
+                    already = any(
+                        abs(existing["total_gb"] - round(tot_mb / 1024.0, 2)) < 0.25 and
+                        (g_name.lower() in existing["name"].lower() or existing["name"].lower() in g_name.lower())
+                        for existing in gpus
+                    )
+                    if not already and tot_mb > 0:
+                        gpus.append({
+                            "name": g_name,
+                            "backend": "cuda",
+                            "total_gb": round(tot_mb / 1024.0, 2),
+                            "used_gb": round(used_mb / 1024.0, 2),
+                            "busy_percent": busy_val
+                        })
+                        sources_used.add("cuda")
+    except Exception:
+        pass
+
+    # 3. Vulkan tramite vulkaninfo (somma schede distinte non già rilevate)
+    try:
+        r_vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=3)
+        if r_vk.returncode == 0 and r_vk.stdout.strip():
+            vk_devs = {}
+            cur_name = ""
+            for line in r_vk.stdout.splitlines():
+                s = line.strip()
+                m_d = re.search(r"deviceName\s*=\s*(.+)", s)
+                if m_d:
+                    cur_name = m_d.group(1).strip()
+                    continue
+                m_h = re.search(r"(?:heapSize|size)\s*=\s*0x[0-9a-fA-F]+\s*\(([^)]+)\)", s)
+                if m_h and cur_name:
+                    val_str = m_h.group(1).upper()
+                    gb_v = 0.0
+                    m_num = re.search(r"([0-9.]+)", val_str)
+                    if m_num:
+                        num_f = float(m_num.group(1))
+                        if "GIB" in val_str or "GB" in val_str:
+                            gb_v = num_f
+                        elif "MIB" in val_str or "MB" in val_str:
+                            gb_v = num_f / 1024.0
+                    if gb_v >= 1.0:
+                        vk_devs[cur_name] = max(vk_devs.get(cur_name, 0.0), round(gb_v, 2))
+                        cur_name = ""
+            for vk_name, vk_gb in vk_devs.items():
+                already = any(
+                    abs(existing["total_gb"] - vk_gb) < 0.35 for existing in gpus
+                )
+                if not already:
+                    gpus.append({
+                        "name": vk_name,
+                        "backend": "vulkan",
+                        "total_gb": vk_gb,
+                        "used_gb": 0.0,
+                        "busy_percent": None
+                    })
+                    sources_used.add("vulkan")
+    except Exception:
+        pass
+
+    return gpus, sorted(sources_used)
+
+def get_realtime_telemetry(cfg):
     u = cfg.get("unsloth", {})
-    fallback_max = float(cfg.get("gpu_vram_max_gb", 16) or 16)
+    fallback_vram_max = float(cfg.get("gpu_vram_max_gb", 16) or 16)
 
-    # 1. Prova prima sull'endpoint HTTP
-    ep_res = query_endpoint_vram(u)
-    if ep_res:
-        return ep_res
+    cpu_pct = get_cpu_usage_percent()
+    ram_stats = get_system_ram_stats()
+    rd_stats = get_ramdisk_stats(cfg)
+    gpus, gpu_backends = collect_host_gpu_metrics()
+    ep_vram = query_endpoint_vram(u)
 
-    # 2. Prova sul target remoto (pct / ssh)
-    remote_res = detect_gpu_vram_from_runner(lambda cmd: _run_shell_on_target(u, cmd), u.get("mode", "pct"))
-    if remote_res:
-        return remote_res
+    if gpus:
+        vram_total_gb = round(sum(g["total_gb"] for g in gpus), 2)
+        vram_used_gb = round(sum(g.get("used_gb", 0.0) for g in gpus), 2)
+        vram_free_gb = round(max(0.0, vram_total_gb - vram_used_gb), 2)
+        busy_list = [g["busy_percent"] for g in gpus if g.get("busy_percent") is not None]
+        gpu_busy_pct = round(sum(busy_list) / len(busy_list), 1) if busy_list else None
+        src_label = "+".join(gpu_backends) + (f" + {ep_vram['source']}" if ep_vram else "")
+    elif ep_vram:
+        vram_total_gb = ep_vram["max_gb"]
+        vram_free_gb = ep_vram["free_gb"]
+        vram_used_gb = round(max(0.0, vram_total_gb - vram_free_gb), 2) if vram_free_gb is not None else 0.0
+        gpu_busy_pct = None
+        src_label = ep_vram["source"]
+    else:
+        vram_total_gb = fallback_vram_max
+        vram_used_gb = 0.0
+        vram_free_gb = fallback_vram_max
+        gpu_busy_pct = None
+        src_label = "config"
 
-    # 3. Prova sull'host locale
-    local_res = detect_gpu_vram_from_runner(
-        lambda cmd: subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=4).stdout
-        if subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=4).returncode == 0 else None,
-        "host"
-    )
-    if local_res:
-        return local_res
+    vram_info = {
+        "max_gb": vram_total_gb,
+        "used_gb": vram_used_gb,
+        "free_gb": vram_free_gb,
+        "busy_percent": gpu_busy_pct,
+        "gpus": gpus,
+        "source": src_label
+    }
 
-    # 4. Fallback manuale in config.json
     return {
-        "max_gb": fallback_max,
-        "free_gb": None,
-        "source": "config"
+        "cpu_percent": cpu_pct,
+        "ram": ram_stats,
+        "ramdisk": rd_stats,
+        "vram": vram_info
     }
 
 def classify_model(name):
@@ -718,7 +805,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .model-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #283548; font-size: 0.9rem; }
   .model-item:last-child { border-bottom: none; }
   .badge { font-size: 0.75rem; padding: 2px 6px; border-radius: 4px; background: #334155; color: #cbd5e1; white-space: nowrap; }
-  .meters { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
+  .meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 20px; }
   .bar-bg { background: #0f172a; height: 14px; border-radius: 7px; overflow: hidden; margin-top: 8px; border: 1px solid var(--border); }
   .bar-fill { height: 100%; background: var(--green); transition: width 0.3s, background 0.3s; width: 0%; }
   .btn-start { background: var(--green); color: #052e16; font-weight: 700; border: none; padding: 12px 24px; font-size: 1rem; border-radius: 8px; cursor: pointer; width: 100%; margin-top: 12px; }
@@ -770,6 +857,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="bar-bg"><div id="vramBar" class="bar-fill"></div></div>
         <small id="vramNote" style="color:var(--muted)">Include peso modello + stima KV Cache (~18%).</small>
+      </div>
+      <div class="card">
+        <div style="display:flex; justify-content:space-between">
+          <strong>CPU & RAM Sistema (Host)</strong>
+          <span id="sysText">CPU 0.0% | RAM 0.0 / 0.0 GB</span>
+        </div>
+        <div class="bar-bg"><div id="sysBar" class="bar-fill"></div></div>
+        <small id="sysNote" style="color:var(--muted)">Telemetria host in tempo reale</small>
       </div>
     </div>
 
@@ -844,8 +939,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 let TOKEN = localStorage.getItem("rd_orch_token") || "";
 let MODELS = [];
 let CFG = {};
-let LIVE_RD = { max_gb: 40, used_gb: 0, source: "config" };
-let LIVE_VRAM = { max_gb: 16, free_gb: null, source: "config" };
+let LIVE_RD = { max_gb: 40, used_gb: 0, free_gb: 40, source: "config" };
+let LIVE_VRAM = { max_gb: 16, used_gb: 0, free_gb: null, busy_percent: null, gpus: [], source: "config" };
+let LIVE_SYS = { cpu_percent: 0, ram: { total_gb: 0, used_gb: 0, available_gb: 0, used_percent: 0 } };
 
 function showTab(t) {
   document.getElementById("dashView").classList.toggle("hidden", t !== "dash");
@@ -876,12 +972,24 @@ async function doLogin() {
   }
 }
 
+async function refreshTelemetryOnly() {
+  if (!TOKEN) return;
+  try {
+    const data = await api("/api/state");
+    LIVE_RD = data.ramdisk || LIVE_RD;
+    LIVE_VRAM = data.vram || LIVE_VRAM;
+    LIVE_SYS = data.telemetry || LIVE_SYS;
+    recalcMeters();
+  } catch (e) {}
+}
+
 async function initApp() {
   const data = await api("/api/state");
   CFG = data.config;
   MODELS = data.models;
   LIVE_RD = data.ramdisk || { max_gb: CFG.ramdisk_max_gb || 40, used_gb: data.ramdisk_used_gb || 0, source: "config" };
-  LIVE_VRAM = data.vram || { max_gb: CFG.gpu_vram_max_gb || 16, free_gb: null, source: "config" };
+  LIVE_VRAM = data.vram || { max_gb: CFG.gpu_vram_max_gb || 16, used_gb: 0, free_gb: null, busy_percent: null, gpus: [], source: "config" };
+  LIVE_SYS = data.telemetry || LIVE_SYS;
   fillSettingsForm();
   renderModels();
   recalcMeters();
@@ -914,26 +1022,37 @@ function recalcMeters() {
   const maxRd = LIVE_RD.max_gb || CFG.ramdisk_max_gb || 40;
   const usedRd = LIVE_RD.used_gb || 0;
   const maxVram = LIVE_VRAM.max_gb || CFG.gpu_vram_max_gb || 16;
+  const usedVram = LIVE_VRAM.used_gb || 0;
 
   document.getElementById("rdText").innerText = `${selRd.toFixed(2)} / ${maxRd.toFixed(2)} GB`;
   const rdPct = Math.min(100, ((usedRd + selRd) / maxRd) * 100);
   const rdBar = document.getElementById("rdBar");
   rdBar.style.width = rdPct + "%";
   rdBar.style.background = rdPct > 90 ? "var(--red)" : (rdPct > 75 ? "var(--warn)" : "var(--green)");
-  document.getElementById("rdSource").innerText = `Occupato su RAMDisk: ${usedRd.toFixed(2)} GB • Fonte: ${LIVE_RD.source}`;
+  document.getElementById("rdSource").innerText = `Occupato: ${usedRd.toFixed(2)} GB • Fonte: ${LIVE_RD.source}`;
 
   document.getElementById("vramText").innerText = `${selVram.toFixed(2)} / ${maxVram.toFixed(2)} GB`;
-  const vPct = Math.min(100, (selVram / maxVram) * 100);
+  const vPct = Math.min(100, ((usedVram + selVram) / maxVram) * 100);
   const vBar = document.getElementById("vramBar");
   vBar.style.width = vPct + "%";
-  vBar.style.background = selVram > maxVram ? "var(--red)" : (vPct > 85 ? "var(--warn)" : "var(--green)");
-  const freeInfo = (LIVE_VRAM.free_gb !== null && LIVE_VRAM.free_gb !== undefined)
-    ? ` • Libera: ${Number(LIVE_VRAM.free_gb).toFixed(2)} GB`
+  vBar.style.background = (usedVram + selVram) > maxVram ? "var(--red)" : (vPct > 85 ? "var(--warn)" : "var(--green)");
+  const busyTxt = (LIVE_VRAM.busy_percent !== null && LIVE_VRAM.busy_percent !== undefined)
+    ? ` • Impegno GPU: ${Number(LIVE_VRAM.busy_percent).toFixed(0)}%`
     : "";
+  const usedVramTxt = ` • Usata: ${usedVram.toFixed(2)} GB`;
   const offloadTxt = selVram > maxVram
-    ? "⚠️ Supera la VRAM GPU: verrà usato offload su RAM/CPU."
-    : "Entra interamente in VRAM GPU (100% accelerazione).";
-  document.getElementById("vramNote").innerText = `${offloadTxt} (${LIVE_VRAM.source}${freeInfo})`;
+    ? "⚠️ Supera la VRAM totale: verrà usato offload."
+    : "Entra nella VRAM rilevata.";
+  document.getElementById("vramNote").innerText = `${offloadTxt} (${LIVE_VRAM.source}${usedVramTxt}${busyTxt})`;
+
+  const cpuP = Number(LIVE_SYS.cpu_percent || 0);
+  const ramObj = LIVE_SYS.ram || { total_gb: 0, used_gb: 0, available_gb: 0, used_percent: 0 };
+  document.getElementById("sysText").innerText = `CPU ${cpuP.toFixed(1)}% | RAM ${Number(ramObj.used_gb || 0).toFixed(1)}/${Number(ramObj.total_gb || 0).toFixed(1)} GB`;
+  const sysBar = document.getElementById("sysBar");
+  const maxLoadPct = Math.min(100, Math.max(cpuP, Number(ramObj.used_percent || 0)));
+  sysBar.style.width = maxLoadPct + "%";
+  sysBar.style.background = maxLoadPct > 90 ? "var(--red)" : (maxLoadPct > 75 ? "var(--warn)" : "var(--green)");
+  document.getElementById("sysNote").innerText = `RAM libera: ${Number(ramObj.available_gb || 0).toFixed(1)} GB (${Number(ramObj.used_percent || 0).toFixed(1)}% usata)`;
 }
 
 function fillSettingsForm() {
@@ -1016,6 +1135,7 @@ async function startOrchestration() {
 if (TOKEN) {
   initApp().then(() => document.getElementById("loginOverlay").classList.add("hidden")).catch(() => {});
 }
+setInterval(refreshTelemetryOnly, 3000);
 </script>
 </body>
 </html>
@@ -1056,14 +1176,14 @@ class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/state":
             cfg = load_config()
             models = discover_models(cfg)
-            rd_stats = get_ramdisk_stats(cfg)
-            vram_stats = get_vram_stats(cfg)
+            telemetry = get_realtime_telemetry(cfg)
             self._send_json(200, {
                 "config": cfg,
                 "models": models,
-                "ramdisk_used_gb": rd_stats["used_gb"],
-                "ramdisk": rd_stats,
-                "vram": vram_stats
+                "ramdisk_used_gb": telemetry["ramdisk"]["used_gb"],
+                "ramdisk": telemetry["ramdisk"],
+                "vram": telemetry["vram"],
+                "telemetry": telemetry
             })
         else:
             self._send_json(404, {"error": "Not found"})
