@@ -3,23 +3,27 @@ set -euo pipefail
 
 APP_DIR="/opt/ramdisk-orchestrator"
 BACKUP_DIR="/var/backups/unsloth-configs"
+CONFIG_FILE="${APP_DIR}/config.json"
 START_PORT=8192
 
-echo "=== Installazione Proxmox RAMDisk & Unsloth Orchestrator ==="
+echo "=== Installazione / Aggiornamento Proxmox RAMDisk & Unsloth Orchestrator ==="
 
-# 1. Trova la prima porta libera a partire da 8192
-PORT=$START_PORT
-while ss -tuln | grep -q ":${PORT} "; do
-    echo "Porta ${PORT} occupata, passo alla successiva..."
-    PORT=$((PORT + 1))
-done
-echo "[OK] Porta selezionata: ${PORT}"
-
-# 2. Crea directory e genera token Web UI
 mkdir -p "$APP_DIR" "$BACKUP_DIR"
-WEB_TOKEN=$(openssl rand -hex 16)
 
-cat <<EOF > "${APP_DIR}/config.json"
+# 1. Gestione config.json: crea solo se non esiste, altrimenti preserva le impostazioni esistenti
+IS_NEW_INSTALL=false
+if [ ! -f "$CONFIG_FILE" ]; then
+    IS_NEW_INSTALL=true
+    PORT=$START_PORT
+    while ss -tuln | grep -q ":${PORT} "; do
+        echo "Porta ${PORT} occupata, passo alla successiva..."
+        PORT=$((PORT + 1))
+    done
+    echo "[OK] Prima installazione. Porta selezionata: ${PORT}"
+
+    WEB_TOKEN=$(openssl rand -hex 16)
+
+    cat <<EOF > "$CONFIG_FILE"
 {
   "web_port": ${PORT},
   "web_token": "${WEB_TOKEN}",
@@ -29,12 +33,12 @@ cat <<EOF > "${APP_DIR}/config.json"
   "unsloth": {
     "mode": "pct",
     "ctid": "107",
-    "endpoint_url": "http://127.0.0.1:8000/v1",
+    "endpoint_url": "http://192.168.1.217:8888/v1",
     "api_token": "sk-unsloth-local",
     "hf_cache_host_path": "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub",
     "config_path_in_ct": "/opt/unsloth_data/config.yaml",
     "service_name": "unsloth-studio",
-    "ssh_host": "",
+    "ssh_host": "192.168.1.217",
     "ssh_port": 22,
     "ssh_user": "root",
     "ssh_password": ""
@@ -51,8 +55,15 @@ cat <<EOF > "${APP_DIR}/config.json"
   }
 }
 EOF
+    chmod 600 "$CONFIG_FILE"
+else
+    echo "[OK] Configurazione esistente rilevata in ${CONFIG_FILE}: verrà preservata."
+    chmod 600 "$CONFIG_FILE"
+    PORT=$(python3 -c 'import json; print(json.load(open("'"$CONFIG_FILE"'")).get("web_port", 8192))')
+    WEB_TOKEN=$(python3 -c 'import json; print(json.load(open("'"$CONFIG_FILE"'")).get("web_token", ""))')
+fi
 
-# 3. Crea script di ripristino al boot (garantisce config originale al riavvio)
+# 2. Aggiorna sempre lo script di ripristino al boot
 cat <<'EOF' > "${APP_DIR}/restore_orig.py"
 #!/usr/bin/env python3
 import json, os, subprocess
@@ -82,7 +93,6 @@ def main():
                 subprocess.run(["pct", "exec", ctid, "--", "systemctl", "restart", svc], check=False)
             print(f"Ripristinato {target_path} su LXC {ctid}")
         else:
-            # Se il container è spento, montiamo temporaneamente o attendiamo avvio
             subprocess.run(["pct", "mount", ctid], check=False)
             rootfs_target = f"/var/lib/lxc/{ctid}/rootfs{target_path}"
             if os.path.exists(os.path.dirname(rootfs_target)):
@@ -95,14 +105,13 @@ if __name__ == "__main__":
 EOF
 chmod +x "${APP_DIR}/restore_orig.py"
 
-# 4. Crea il Backend + Frontend Web App (Python standard library)
+# 3. Aggiorna sempre il Backend + Frontend Web App (con fix sintassi JS \n)
 cat <<'EOF' > "${APP_DIR}/app.py"
 #!/usr/bin/env python3
 import http.server
 import socketserver
 import json
 import os
-import re
 import glob
 import shutil
 import subprocess
@@ -144,7 +153,6 @@ def classify_model(name):
         return "coding"
 
 def estimate_vram_gb(size_gb, name):
-    # Stima peso modello + overhead KV cache (~18%)
     n = name.lower()
     if "embed" in n or "bge" in n:
         return round(size_gb * 1.1, 2)
@@ -158,7 +166,6 @@ def discover_models(cfg):
     token = u.get("api_token", "")
     cache_dir = u.get("hf_cache_host_path", "")
 
-    # 1. Prova lettura dall'endpoint API (/v1/models)
     if endpoint:
         try:
             url = endpoint if endpoint.endswith("/models") else f"{endpoint}/models"
@@ -171,7 +178,6 @@ def discover_models(cfg):
                     mid = item.get("id", "")
                     if mid and mid not in seen:
                         seen.add(mid)
-                        # Cerca corrispondenza su disco per calcolare il peso reale
                         disk_path = ""
                         size_gb = 4.5
                         if cache_dir and os.path.exists(cache_dir):
@@ -192,7 +198,6 @@ def discover_models(cfg):
         except Exception:
             pass
 
-    # 2. Integra con i modelli locali presenti nella cache HuggingFace
     if cache_dir and os.path.exists(cache_dir):
         for entry in sorted(os.listdir(cache_dir)):
             if entry.startswith("models--"):
@@ -269,8 +274,6 @@ def apply_ramdisk_start(selected_models):
     os.makedirs(rd_dir, exist_ok=True)
     logs = []
 
-    # 1. Copia i modelli selezionati in RAMDisk (e risolve eventuali symlink HF blobs)
-    copied_paths = []
     for m in selected_models:
         src = m.get("disk_path", "")
         if src and os.path.exists(src):
@@ -281,22 +284,18 @@ def apply_ramdisk_start(selected_models):
                 logs.append(f"Copiato {m['id']} in {dst}")
             else:
                 logs.append(f"Già presente in RAMDisk: {m['id']}")
-            copied_paths.append(dst)
         else:
             logs.append(f"ATTENZIONE: path disco non trovato per {m['id']}, salto copia file.")
 
-    # 2. Legge file di configurazione da Unsloth
     tmp_current = os.path.join(BACKUP_DIR, "current_fetched.conf")
     ok, err = pull_config_from_target(u, tmp_current)
     if not ok:
         return False, f"Impossibile leggere config Unsloth ({u.get('config_path_in_ct')}): {err}\n" + "\n".join(logs)
 
-    # 3. Salva la copia .orig immutabile (solo la primissima volta)
     if not os.path.exists(ORIG_FILE):
         shutil.copy2(tmp_current, ORIG_FILE)
         logs.append("Creato snapshot originale immutabile (unsloth_config.orig).")
 
-    # 4. Crea backup con rotazione ultimi 10
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     bkp_file = os.path.join(BACKUP_DIR, f"unsloth_config_{ts}.bak")
     shutil.copy2(tmp_current, bkp_file)
@@ -306,18 +305,15 @@ def apply_ramdisk_start(selected_models):
         os.remove(oldest)
     logs.append(f"Backup creato: {os.path.basename(bkp_file)} (totale salvati: {len(all_bkps)}/10)")
 
-    # 5. Sostituisce il path dei modelli nel file di configurazione
     with open(tmp_current, "r", encoding="utf-8", errors="ignore") as f:
         content = f.read()
 
     old_base = os.path.dirname(u.get("hf_cache_host_path", "").rstrip("/"))
-    # Sostituisce riferimenti al vecchio path cache o modelli con /mnt/ramdisk/models
     updated_content = content
     for possible_old in ["/opt/unsloth_data/huggingface/hub", "/opt/unsloth_data/models", old_base]:
         if possible_old and possible_old in updated_content:
             updated_content = updated_content.replace(possible_old, rd_dir)
 
-    # Se è un YAML/JSON/ENV senza path esplicito, aggiunge/aggiorna la chiave model_dir / HF_HUB_CACHE
     if updated_content == content:
         if u.get("config_path_in_ct", "").endswith(".json"):
             try:
@@ -334,7 +330,6 @@ def apply_ramdisk_start(selected_models):
     with open(tmp_modified, "w", encoding="utf-8") as f:
         f.write(updated_content)
 
-    # 6. Push nuova configurazione e riavvio servizio Unsloth
     ok_push, err_push = push_config_to_target(u, tmp_modified)
     if not ok_push:
         return False, f"Errore invio configurazione modificata: {err_push}"
@@ -350,7 +345,7 @@ def apply_ramdisk_start(selected_models):
 
     return True, "\n".join(logs)
 
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="it">
 <head>
 <meta charset="UTF-8">
@@ -390,7 +385,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="login-box">
     <h2 style="margin-top:0">Autenticazione Richiesta</h2>
     <p style="font-size:0.85rem; color:var(--muted)">Inserisci il Web Token di accesso all'orchestratore Proxmox.</p>
-    <input type="password" id="tokenInput" placeholder="Web Token..." style="margin-bottom:12px">
+    <input type="password" id="tokenInput" placeholder="Web Token..." style="margin-bottom:12px" onkeydown="if(event.key==='Enter') doLogin()">
     <button class="btn-save" style="width:100%" onclick="doLogin()">Accedi</button>
     <p id="loginErr" style="color:var(--red); font-size:0.82rem; margin-top:8px"></p>
   </div>
@@ -459,12 +454,12 @@ HTML_PAGE = """<!DOCTYPE html>
             </select>
           </div>
           <div><label>CTID Container LXC</label><input id="u_ctid" placeholder="107"></div>
-          <div><label>Endpoint API URL (IP:Porta)</label><input id="u_endpoint" placeholder="http://127.0.0.1:8000/v1"></div>
+          <div><label>Endpoint API URL (IP:Porta)</label><input id="u_endpoint" placeholder="http://192.168.1.217:8888/v1"></div>
           <div><label>API Token Unsloth</label><input type="password" id="u_token"></div>
           <div><label>Path Cache HF su Host</label><input id="u_cache"></div>
           <div><label>Path File Config nel Container</label><input id="u_cfgpath"></div>
           <div><label>Nome Servizio Systemd</label><input id="u_svc" placeholder="unsloth-studio"></div>
-          <div><label>SSH Host / IP (se SSH)</label><input id="u_ssh_host" placeholder="192.168.1.107"></div>
+          <div><label>SSH Host / IP (se SSH)</label><input id="u_ssh_host" placeholder="192.168.1.217"></div>
           <div><label>SSH Porta</label><input id="u_ssh_port" type="number" value="22"></div>
           <div><label>SSH Utente</label><input id="u_ssh_user" value="root"></div>
           <div style="grid-column: span 2"><label>SSH Password (opzionale)</label><input type="password" id="u_ssh_pwd"></div>
@@ -729,8 +724,11 @@ if __name__ == "__main__":
 EOF
 chmod +x "${APP_DIR}/app.py"
 
-# 5. Crea i servizi systemd (Web UI + Ripristino al Boot)
-cat <<EOF > /etc/systemd/system/ramdisk-orchestrator.service
+# 4. Gestione unità systemd: aggiorna e ricarica daemon solo se nuove o modificate
+UNIT_CHANGED=false
+
+TMP_ORCH_UNIT=$(mktemp)
+cat <<EOF > "$TMP_ORCH_UNIT"
 [Unit]
 Description=Proxmox RAMDisk & Unsloth Web Orchestrator
 After=network.target mnt-ramdisk.mount ramdisk-init.service
@@ -745,7 +743,19 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-cat <<EOF > /etc/systemd/system/unsloth-config-restore.service
+ORCH_UNIT_PATH="/etc/systemd/system/ramdisk-orchestrator.service"
+if [ ! -f "$ORCH_UNIT_PATH" ] || ! cmp -s "$TMP_ORCH_UNIT" "$ORCH_UNIT_PATH"; then
+    mv "$TMP_ORCH_UNIT" "$ORCH_UNIT_PATH"
+    chmod 644 "$ORCH_UNIT_PATH"
+    UNIT_CHANGED=true
+    echo "[OK] Unità systemd ramdisk-orchestrator.service creata/aggiornata."
+else
+    rm -f "$TMP_ORCH_UNIT"
+    echo "[OK] Unità systemd ramdisk-orchestrator.service invariata."
+fi
+
+TMP_RESTORE_UNIT=$(mktemp)
+cat <<EOF > "$TMP_RESTORE_UNIT"
 [Unit]
 Description=Ripristina configurazione originale Unsloth al riavvio
 Before=pve-guests.service
@@ -759,17 +769,43 @@ ExecStart=/usr/bin/python3 ${APP_DIR}/restore_orig.py
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable --now ramdisk-orchestrator.service
-systemctl enable unsloth-config-restore.service
+RESTORE_UNIT_PATH="/etc/systemd/system/unsloth-config-restore.service"
+if [ ! -f "$RESTORE_UNIT_PATH" ] || ! cmp -s "$TMP_RESTORE_UNIT" "$RESTORE_UNIT_PATH"; then
+    mv "$TMP_RESTORE_UNIT" "$RESTORE_UNIT_PATH"
+    chmod 644 "$RESTORE_UNIT_PATH"
+    UNIT_CHANGED=true
+    echo "[OK] Unità systemd unsloth-config-restore.service creata/aggiornata."
+else
+    rm -f "$TMP_RESTORE_UNIT"
+    echo "[OK] Unità systemd unsloth-config-restore.service invariata."
+fi
+
+# 5. Applica modifiche systemd e riavvia l'applicativo
+if [ "$UNIT_CHANGED" = true ]; then
+    systemctl daemon-reload
+    systemctl enable ramdisk-orchestrator.service
+    systemctl enable unsloth-config-restore.service
+fi
+
+if systemctl is-active --quiet ramdisk-orchestrator.service; then
+    systemctl restart ramdisk-orchestrator.service
+    echo "[OK] Servizio ramdisk-orchestrator.service riavviato con il nuovo codice."
+else
+    systemctl start ramdisk-orchestrator.service
+    echo "[OK] Servizio ramdisk-orchestrator.service avviato."
+fi
 
 HOST_IP=$(hostname -I | awk '{print $1}')
 echo ""
 echo "=================================================================="
-echo " INSTALLAZIONE COMPLETATA CON SUCCESSO"
+if [ "$IS_NEW_INSTALL" = true ]; then
+    echo " INSTALLAZIONE COMPLETATA CON SUCCESSO"
+else
+    echo " AGGIORNAMENTO APPLICATIVO COMPLETATO (CONFIG PRESERVATA)"
+fi
 echo "=================================================================="
 echo " URL Web UI : http://${HOST_IP}:${PORT}"
 echo " Web Token  : ${WEB_TOKEN}"
-echo " Config file: ${APP_DIR}/config.json"
-echo " Backup dir : ${BACKUP_DIR} (max 10 rotazioni + .orig al boot)"
+echo " Config file: ${CONFIG_FILE}"
+echo " Backup dir : ${BACKUP_DIR}"
 echo "=================================================================="
