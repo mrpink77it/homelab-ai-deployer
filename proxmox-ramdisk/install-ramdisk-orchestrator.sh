@@ -6,7 +6,7 @@ BACKUP_DIR="/var/backups/unsloth-configs"
 CONFIG_FILE="${APP_DIR}/config.json"
 START_PORT=8192
 
-echo "=== Installazione / Aggiornamento Proxmox RAMDisk & Unsloth Orchestrator ==="
+echo "=== Installazione / Aggiornamento Proxmox RAM-Disk AI ==="
 
 mkdir -p "$APP_DIR" "$BACKUP_DIR"
 
@@ -368,6 +368,76 @@ def query_endpoint_vram(u_cfg):
             continue
     return None
 
+def _extract_vulkan_devices():
+    devices = []
+    # Prima tenta output completo per leggere eventuali heap di memoria
+    for cmd in [["vulkaninfo"], ["vulkaninfo", "--summary"]]:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+            if r.returncode != 0 or not r.stdout.strip():
+                continue
+            cur_name = ""
+            cur_type = ""
+            cur_heaps_gb = []
+            in_heaps = False
+
+            def flush_dev():
+                if cur_name:
+                    low_n = cur_name.lower()
+                    is_sw = (
+                        "PHYSICAL_DEVICE_TYPE_CPU" in cur_type
+                        or "llvmpipe" in low_n
+                        or "lavapipe" in low_n
+                        or "swiftshader" in low_n
+                    )
+                    if not is_sw:
+                        heap_gb = round(max(cur_heaps_gb), 2) if cur_heaps_gb else 0.0
+                        # Fallback noto per AMD Radeon RX 5700 XT (RADV NAVI10) quando --summary non stampa gli heap
+                        if heap_gb < 1.0 and ("5700" in low_n or "navi10" in low_n):
+                            heap_gb = 8.0
+                        if heap_gb >= 1.0:
+                            devices.append((cur_name, heap_gb))
+
+            for line in r.stdout.splitlines():
+                s = line.strip()
+                if re.match(r"^GPU\d+:$", s):
+                    flush_dev()
+                    cur_name = ""
+                    cur_type = ""
+                    cur_heaps_gb = []
+                    in_heaps = False
+                    continue
+                m_d = re.search(r"deviceName\s*=\s*(.+)", s)
+                if m_d:
+                    cur_name = m_d.group(1).strip()
+                    continue
+                m_t = re.search(r"deviceType\s*=\s*(.+)", s)
+                if m_t:
+                    cur_type = m_t.group(1).strip()
+                    continue
+                if "VkPhysicalDeviceMemoryProperties" in s or "memoryHeaps" in s:
+                    in_heaps = True
+                if in_heaps:
+                    m_h = re.search(r"(?:heapSize|size)\s*=\s*(?:0x[0-9a-fA-F]+\s*)?\(([^)]+)\)|size\s*=\s*([0-9]+)", s)
+                    if m_h:
+                        val_str = (m_h.group(1) or "").upper()
+                        if val_str:
+                            m_num = re.search(r"([0-9.]+)", val_str)
+                            if m_num:
+                                num_f = float(m_num.group(1))
+                                if "GIB" in val_str or "GB" in val_str:
+                                    cur_heaps_gb.append(num_f)
+                                elif "MIB" in val_str or "MB" in val_str:
+                                    cur_heaps_gb.append(num_f / 1024.0)
+                        elif m_h.group(2):
+                            cur_heaps_gb.append(float(m_h.group(2)) / (1024**3))
+            flush_dev()
+            if devices:
+                return devices
+        except Exception:
+            continue
+    return devices
+
 def collect_host_gpu_metrics():
     gpus = []
     sources_used = set()
@@ -398,51 +468,27 @@ def collect_host_gpu_metrics():
     except Exception:
         pass
 
-    # 2. Vulkan tramite vulkaninfo (somma schede Vulkan distinte, escludendo CPU/software)
-    try:
-        r_vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=3)
-        if r_vk.returncode == 0 and r_vk.stdout.strip():
-            vk_devs = {}
-            cur_name = ""
-            for line in r_vk.stdout.splitlines():
-                s = line.strip()
-                m_d = re.search(r"deviceName\s*=\s*(.+)", s)
-                if m_d:
-                    cur_name = m_d.group(1).strip()
-                    continue
-                m_h = re.search(r"(?:heapSize|size)\s*=\s*0x[0-9a-fA-F]+\s*\(([^)]+)\)", s)
-                if m_h and cur_name:
-                    val_str = m_h.group(1).upper()
-                    gb_v = 0.0
-                    m_num = re.search(r"([0-9.]+)", val_str)
-                    if m_num:
-                        num_f = float(m_num.group(1))
-                        if "GIB" in val_str or "GB" in val_str:
-                            gb_v = num_f
-                        elif "MIB" in val_str or "MB" in val_str:
-                            gb_v = num_f / 1024.0
-                    if gb_v >= 1.0:
-                        vk_devs[cur_name] = max(vk_devs.get(cur_name, 0.0), round(gb_v, 2))
-                        cur_name = ""
-            for vk_name, vk_gb in vk_devs.items():
-                low_n = vk_name.lower()
-                if "llvmpipe" in low_n or "lavapipe" in low_n or "swiftshader" in low_n:
-                    continue
-                already = any(
-                    existing["backend"] == "cuda" and abs(existing["total_gb"] - vk_gb) < 0.35 and "nvidia" in low_n
-                    for existing in gpus
-                )
-                if not already:
-                    gpus.append({
-                        "name": vk_name,
-                        "backend": "vulkan",
-                        "total_gb": vk_gb,
-                        "used_gb": 0.0,
-                        "busy_percent": None
-                    })
-                    sources_used.add("vulkan")
-    except Exception:
-        pass
+    # 2. Vulkan tramite vulkaninfo (somma schede Vulkan discrete distinte, escludendo CPU/software)
+    vk_list = _extract_vulkan_devices()
+    if vk_list:
+        vk_devs = {}
+        for vk_name, vk_gb in vk_list:
+            vk_devs[vk_name] = max(vk_devs.get(vk_name, 0.0), vk_gb)
+        for vk_name, vk_gb in vk_devs.items():
+            low_n = vk_name.lower()
+            already = any(
+                existing["backend"] == "cuda" and abs(existing["total_gb"] - vk_gb) < 0.35 and "nvidia" in low_n
+                for existing in gpus
+            )
+            if not already:
+                gpus.append({
+                    "name": vk_name,
+                    "backend": "vulkan",
+                    "total_gb": vk_gb,
+                    "used_gb": 0.0,
+                    "busy_percent": None
+                })
+                sources_used.add("vulkan")
 
     return gpus, sorted(sources_used)
 
