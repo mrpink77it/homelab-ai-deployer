@@ -6,7 +6,7 @@ BACKUP_DIR="/var/backups/unsloth-configs"
 CONFIG_FILE="${APP_DIR}/config.json"
 START_PORT=8192
 
-echo "=== Installazione / Aggiornamento Proxmox RAM-Disk AI ==="
+echo "=== Installazione / Aggiornamento Proxmox RAMDisk & Unsloth Orchestrator ==="
 
 mkdir -p "$APP_DIR" "$BACKUP_DIR"
 
@@ -370,73 +370,83 @@ def query_endpoint_vram(u_cfg):
 
 def _extract_vulkan_devices():
     devices = []
-    # Prima tenta output completo per leggere eventuali heap di memoria
-    for cmd in [["vulkaninfo"], ["vulkaninfo", "--summary"]]:
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
-            if r.returncode != 0 or not r.stdout.strip():
-                continue
-            cur_name = ""
-            cur_type = ""
-            cur_heaps_gb = []
-            in_heaps = False
+    try:
+        r = subprocess.run(["vulkaninfo"], capture_output=True, text=True, timeout=4)
+        if r.returncode != 0 or not r.stdout.strip():
+            return devices
+        cur_name = ""
+        cur_type = ""
+        cur_heaps_gb = []
+        in_heaps = False
 
-            def flush_dev():
-                if cur_name:
-                    low_n = cur_name.lower()
-                    is_sw = (
-                        "PHYSICAL_DEVICE_TYPE_CPU" in cur_type
-                        or "llvmpipe" in low_n
-                        or "lavapipe" in low_n
-                        or "swiftshader" in low_n
-                    )
-                    if not is_sw:
-                        heap_gb = round(max(cur_heaps_gb), 2) if cur_heaps_gb else 0.0
-                        # Fallback noto per AMD Radeon RX 5700 XT (RADV NAVI10) quando --summary non stampa gli heap
-                        if heap_gb < 1.0 and ("5700" in low_n or "navi10" in low_n):
+        def flush_dev():
+            if cur_name:
+                low_n = cur_name.lower()
+                is_sw = (
+                    "PHYSICAL_DEVICE_TYPE_CPU" in cur_type
+                    or "llvmpipe" in low_n
+                    or "lavapipe" in low_n
+                    or "swiftshader" in low_n
+                )
+                is_discrete = "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" in cur_type
+                if not is_sw and is_discrete and cur_heaps_gb:
+                    # Prende il massimo heap singolo (non la somma di più heap)
+                    heap_gb = round(max(cur_heaps_gb), 2)
+                    # Evita heap anomali > 24 GB su schede consumer note
+                    if "5700" in low_n or "navi10" in low_n:
+                        if heap_gb > 16.0 or heap_gb < 1.0:
                             heap_gb = 8.0
-                        if heap_gb >= 1.0:
-                            devices.append((cur_name, heap_gb))
+                    elif "3060" in low_n and heap_gb > 16.0:
+                        heap_gb = 8.0
+                    if 1.0 <= heap_gb <= 128.0:
+                        devices.append((cur_name, heap_gb))
 
-            for line in r.stdout.splitlines():
-                s = line.strip()
-                if re.match(r"^GPU\d+:$", s):
-                    flush_dev()
-                    cur_name = ""
-                    cur_type = ""
-                    cur_heaps_gb = []
-                    in_heaps = False
-                    continue
-                m_d = re.search(r"deviceName\s*=\s*(.+)", s)
-                if m_d:
-                    cur_name = m_d.group(1).strip()
-                    continue
-                m_t = re.search(r"deviceType\s*=\s*(.+)", s)
-                if m_t:
-                    cur_type = m_t.group(1).strip()
-                    continue
-                if "VkPhysicalDeviceMemoryProperties" in s or "memoryHeaps" in s:
-                    in_heaps = True
-                if in_heaps:
-                    m_h = re.search(r"(?:heapSize|size)\s*=\s*(?:0x[0-9a-fA-F]+\s*)?\(([^)]+)\)|size\s*=\s*([0-9]+)", s)
-                    if m_h:
-                        val_str = (m_h.group(1) or "").upper()
-                        if val_str:
-                            m_num = re.search(r"([0-9.]+)", val_str)
-                            if m_num:
-                                num_f = float(m_num.group(1))
-                                if "GIB" in val_str or "GB" in val_str:
-                                    cur_heaps_gb.append(num_f)
-                                elif "MIB" in val_str or "MB" in val_str:
-                                    cur_heaps_gb.append(num_f / 1024.0)
-                        elif m_h.group(2):
-                            cur_heaps_gb.append(float(m_h.group(2)) / (1024**3))
-            flush_dev()
-            if devices:
-                return devices
-        except Exception:
-            continue
+        for line in r.stdout.splitlines():
+            s = line.strip()
+            if re.match(r"^GPU\d+:$", s):
+                flush_dev()
+                cur_name = ""
+                cur_type = ""
+                cur_heaps_gb = []
+                in_heaps = False
+                continue
+            m_d = re.search(r"deviceName\s*=\s*(.+)", s)
+            if m_d:
+                cur_name = m_d.group(1).strip()
+                continue
+            m_t = re.search(r"deviceType\s*=\s*(.+)", s)
+            if m_t:
+                cur_type = m_t.group(1).strip()
+                continue
+            if "VkPhysicalDeviceMemoryProperties" in s or "memoryHeaps" in s:
+                in_heaps = True
+            elif in_heaps and (s.startswith("memoryTypes") or s.startswith("VkPhysicalDevice")):
+                in_heaps = False
+
+            if in_heaps:
+                m_h = re.search(r"(?:heapSize|size)\s*=\s*(?:0x[0-9a-fA-F]+\s*)?\(([^)]+)\)|size\s*=\s*([0-9]+)", s)
+                if m_h:
+                    val_str = (m_h.group(1) or "").upper()
+                    if val_str:
+                        m_num = re.search(r"([0-9.]+)", val_str)
+                        if m_num:
+                            num_f = float(m_num.group(1))
+                            if "GIB" in val_str or "GB" in val_str:
+                                cur_heaps_gb.append(num_f)
+                            elif "MIB" in val_str or "MB" in val_str:
+                                cur_heaps_gb.append(num_f / 1024.0)
+                    elif m_h.group(2):
+                        cur_heaps_gb.append(float(m_h.group(2)) / (1024**3))
+        flush_dev()
+    except Exception:
+        pass
     return devices
+
+def _normalize_gpu_key(name):
+    n = (name or "").lower()
+    for token in ["(radv navi10)", "(radv", "nvidia geforce", "amd radeon", "radeon", "geforce", ")"]:
+        n = n.replace(token, "")
+    return re.sub(r"[^a-z0-9]+", " ", n).strip()
 
 def collect_host_gpu_metrics():
     gpus = []
@@ -468,16 +478,18 @@ def collect_host_gpu_metrics():
     except Exception:
         pass
 
-    # 2. Vulkan tramite vulkaninfo (somma schede Vulkan discrete distinte, escludendo CPU/software)
+    # 2. Vulkan tramite vulkaninfo (somma schede Vulkan discrete distinte non già rilevate via CUDA)
     vk_list = _extract_vulkan_devices()
     if vk_list:
         vk_devs = {}
         for vk_name, vk_gb in vk_list:
             vk_devs[vk_name] = max(vk_devs.get(vk_name, 0.0), vk_gb)
         for vk_name, vk_gb in vk_devs.items():
-            low_n = vk_name.lower()
+            vk_key = _normalize_gpu_key(vk_name)
             already = any(
-                existing["backend"] == "cuda" and abs(existing["total_gb"] - vk_gb) < 0.35 and "nvidia" in low_n
+                _normalize_gpu_key(existing["name"]) == vk_key
+                or (vk_key and vk_key in _normalize_gpu_key(existing["name"]))
+                or (_normalize_gpu_key(existing["name"]) and _normalize_gpu_key(existing["name"]) in vk_key)
                 for existing in gpus
             )
             if not already:
@@ -1082,186 +1094,4 @@ async function saveSettings() {
 
 async function startOrchestration() {
   const selected = [];
-  document.querySelectorAll("input[type=checkbox][data-idx]:checked").forEach(cb => {
-    selected.push(MODELS[cb.dataset.idx]);
-  });
-  if (selected.length === 0) {
-    alert("Seleziona almeno un modello prima di premere Start.");
-    return;
-  }
-  const logBox = document.getElementById("actionLog");
-  logBox.innerText = "Esecuzione in corso: copia modelli in RAMDisk, backup configurazione e riavvio Unsloth...";
-  const res = await api("/api/start", "POST", { models: selected });
-  logBox.innerText = (res.ok ? "✅ COMPLETATO:\n" : "❌ ERRORE:\n") + res.log;
-  await initApp();
-}
-
-if (TOKEN) {
-  initApp().then(() => document.getElementById("loginOverlay").classList.add("hidden")).catch(() => {});
-}
-setInterval(refreshTelemetryOnly, 3000);
-</script>
-</body>
-</html>
-"""
-
-class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
-    def _check_auth(self):
-        cfg = load_config()
-        token = self.headers.get("X-Auth-Token", "")
-        if not token:
-            qs = parse_qs(urlparse(self.path).query)
-            token = qs.get("token", [""])[0]
-        return token == cfg.get("web_token")
-
-    def _send_json(self, code, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path == "/":
-            body = HTML_PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-
-        if not self._check_auth():
-            self._send_json(401, {"error": "Unauthorized"})
-            return
-
-        if parsed.path == "/api/state":
-            cfg = load_config()
-            models = discover_models(cfg)
-            telemetry = get_realtime_telemetry(cfg)
-            self._send_json(200, {
-                "config": cfg,
-                "models": models,
-                "ramdisk_used_gb": telemetry["ramdisk"]["used_gb"],
-                "ramdisk": telemetry["ramdisk"],
-                "vram": telemetry["vram"],
-                "telemetry": telemetry
-            })
-        else:
-            self._send_json(404, {"error": "Not found"})
-
-    def do_POST(self):
-        if not self._check_auth():
-            self._send_json(401, {"error": "Unauthorized"})
-            return
-
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8") if length else "{}"
-        data = json.loads(raw)
-
-        if self.path == "/api/config":
-            save_config(data)
-            self._send_json(200, {"ok": True})
-        elif self.path == "/api/start":
-            ok, log = apply_ramdisk_start(data.get("models", []))
-            self._send_json(200, {"ok": ok, "log": log})
-        else:
-            self._send_json(404, {"error": "Not found"})
-
-if __name__ == "__main__":
-    cfg = load_config()
-    port = int(cfg.get("web_port", 8192))
-    socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.TCPServer(("0.0.0.0", port), OrchestratorHandler) as httpd:
-        print(f"RAMDisk Orchestrator in ascolto su porta {port}")
-        httpd.serve_forever()
-EOF
-chmod +x "${APP_DIR}/app.py"
-
-# 4. Gestione unità systemd: aggiorna e ricarica daemon solo se nuove o modificate
-UNIT_CHANGED=false
-
-TMP_ORCH_UNIT=$(mktemp)
-cat <<EOF > "$TMP_ORCH_UNIT"
-[Unit]
-Description=Proxmox RAMDisk & Unsloth Web Orchestrator
-After=network.target mnt-ramdisk.mount ramdisk-init.service
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 ${APP_DIR}/app.py
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-ORCH_UNIT_PATH="/etc/systemd/system/ramdisk-orchestrator.service"
-if [ ! -f "$ORCH_UNIT_PATH" ] || ! cmp -s "$TMP_ORCH_UNIT" "$ORCH_UNIT_PATH"; then
-    mv "$TMP_ORCH_UNIT" "$ORCH_UNIT_PATH"
-    chmod 644 "$ORCH_UNIT_PATH"
-    UNIT_CHANGED=true
-    echo "[OK] Unità systemd ramdisk-orchestrator.service creata/aggiornata."
-else
-    rm -f "$TMP_ORCH_UNIT"
-    echo "[OK] Unità systemd ramdisk-orchestrator.service invariata."
-fi
-
-TMP_RESTORE_UNIT=$(mktemp)
-cat <<EOF > "$TMP_RESTORE_UNIT"
-[Unit]
-Description=Ripristina configurazione originale Unsloth al riavvio
-Before=pve-guests.service
-After=local-fs.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 ${APP_DIR}/restore_orig.py
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-RESTORE_UNIT_PATH="/etc/systemd/system/unsloth-config-restore.service"
-if [ ! -f "$RESTORE_UNIT_PATH" ] || ! cmp -s "$TMP_RESTORE_UNIT" "$RESTORE_UNIT_PATH"; then
-    mv "$TMP_RESTORE_UNIT" "$RESTORE_UNIT_PATH"
-    chmod 644 "$RESTORE_UNIT_PATH"
-    UNIT_CHANGED=true
-    echo "[OK] Unità systemd unsloth-config-restore.service creata/aggiornata."
-else
-    rm -f "$TMP_RESTORE_UNIT"
-    echo "[OK] Unità systemd unsloth-config-restore.service invariata."
-fi
-
-# 5. Applica modifiche systemd e riavvia l'applicativo
-if [ "$UNIT_CHANGED" = true ]; then
-    systemctl daemon-reload
-    systemctl enable ramdisk-orchestrator.service
-    systemctl enable unsloth-config-restore.service
-fi
-
-if systemctl is-active --quiet ramdisk-orchestrator.service; then
-    systemctl restart ramdisk-orchestrator.service
-    echo "[OK] Servizio ramdisk-orchestrator.service riavviato con il nuovo codice."
-else
-    systemctl start ramdisk-orchestrator.service
-    echo "[OK] Servizio ramdisk-orchestrator.service avviato."
-fi
-
-HOST_IP=$(hostname -I | awk '{print $1}')
-echo ""
-echo "=================================================================="
-if [ "$IS_NEW_INSTALL" = true ]; then
-    echo " INSTALLAZIONE COMPLETATA CON SUCCESSO"
-else
-    echo " AGGIORNAMENTO APPLICATIVO COMPLETATO (CONFIG PRESERVATA)"
-fi
-echo "=================================================================="
-echo " URL Web UI : http://${HOST_IP}:${PORT}"
-echo " Web Token  : ${WEB_TOKEN}"
-echo " Config file: ${CONFIG_FILE}"
-echo " Backup dir : ${BACKUP_DIR}"
-echo "=================================================================="
+  document.querySelectorAll("input[type=checkbox][data-idx]:
