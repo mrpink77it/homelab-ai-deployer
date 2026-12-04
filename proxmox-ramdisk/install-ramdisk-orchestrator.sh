@@ -239,26 +239,6 @@ def get_system_ram_stats():
         "used_percent": pct
     }
 
-def is_amd_gt_rx6000(gpu_name):
-    low = (gpu_name or "").lower()
-    if any(legacy in low for legacy in [
-        "rx 4", "rx4", "rx 5", "rx5", "vega", "polaris", "radeon hd",
-        "r5 ", "r7 ", "r9 ", "fury", "nano"
-    ]):
-        return False
-    if any(modern in low for modern in [
-        "instinct", "mi100", "mi200", "mi210", "mi250", "mi300",
-        "radeon pro w6", "radeon pro w7", "radeon pro v620", "radeon pro v710"
-    ]):
-        return True
-    for m in re.finditer(r"(?:rx\s*|radeon\s+rx\s*)(\d{4})", low):
-        try:
-            if int(m.group(1)) >= 6000:
-                return True
-        except ValueError:
-            pass
-    return False
-
 def _parse_vram_from_payload(data):
     total_gb = 0.0
     free_gb = None
@@ -392,67 +372,7 @@ def collect_host_gpu_metrics():
     gpus = []
     sources_used = set()
 
-    # 1. DRM / sysfs su host (escludendo card*-DP-*, card*-HDMI-*, ecc.)
-    for entry in sorted(os.listdir("/sys/class/drm") if os.path.exists("/sys/class/drm") else []):
-        if not re.match(r"^card\d+$", entry):
-            continue
-        dev_dir = os.path.join("/sys/class/drm", entry, "device")
-        tot_path = os.path.join(dev_dir, "mem_info_vram_total")
-        if not os.path.isfile(tot_path):
-            continue
-        try:
-            with open(tot_path, "r", encoding="utf-8") as f:
-                tot_bytes = int(f.read().strip() or "0")
-            if tot_bytes <= 0:
-                continue
-            used_bytes = 0
-            used_path = os.path.join(dev_dir, "mem_info_vram_used")
-            if os.path.isfile(used_path):
-                with open(used_path, "r", encoding="utf-8") as f:
-                    used_bytes = int(f.read().strip() or "0")
-
-            busy_pct = None
-            busy_path = os.path.join(dev_dir, "gpu_busy_percent")
-            if os.path.isfile(busy_path):
-                with open(busy_path, "r", encoding="utf-8") as f:
-                    val_s = f.read().strip()
-                    if val_s:
-                        busy_pct = float(val_s)
-
-            desc = ""
-            try:
-                real_dev = os.path.realpath(dev_dir)
-                bdf = os.path.basename(real_dev)
-                lspci_out = subprocess.run(["lspci", "-s", bdf], capture_output=True, text=True, timeout=2).stdout.strip()
-                desc = lspci_out
-            except Exception:
-                pass
-            if not desc:
-                uevent_p = os.path.join(dev_dir, "uevent")
-                if os.path.isfile(uevent_p):
-                    with open(uevent_p, "r", encoding="utf-8", errors="ignore") as f:
-                        desc = f.read()
-
-            # Filtra AMD serie > RX 6000 se identificabile come AMD/Radeon
-            is_amd_like = any(t in desc.lower() for t in ["amd", "ati", "radeon", "instinct"])
-            if is_amd_like and not is_amd_gt_rx6000(desc):
-                continue
-
-            tot_gb = round(tot_bytes / (1024**3), 2)
-            used_gb = round(used_bytes / (1024**3), 2)
-            name = desc.split(":", 2)[-1].strip() if ":" in desc else f"DRM {entry}"
-            gpus.append({
-                "name": name or entry,
-                "backend": "sysfs/amdgpu",
-                "total_gb": tot_gb,
-                "used_gb": used_gb,
-                "busy_percent": busy_pct
-            })
-            sources_used.add("sysfs/amdgpu")
-        except Exception:
-            continue
-
-    # 2. NVIDIA tramite nvidia-smi
+    # 1. CUDA (somma di tutte le GPU NVIDIA via nvidia-smi)
     try:
         r_nv = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
@@ -466,13 +386,7 @@ def collect_host_gpu_metrics():
                     tot_mb = float(parts[1])
                     used_mb = float(parts[2])
                     busy_val = float(parts[3]) if len(parts) > 3 and parts[3].replace(".", "", 1).isdigit() else None
-                    # Evita doppio conteggio se già presente con stesso nome/taglia
-                    already = any(
-                        abs(existing["total_gb"] - round(tot_mb / 1024.0, 2)) < 0.25 and
-                        (g_name.lower() in existing["name"].lower() or existing["name"].lower() in g_name.lower())
-                        for existing in gpus
-                    )
-                    if not already and tot_mb > 0:
+                    if tot_mb > 0:
                         gpus.append({
                             "name": g_name,
                             "backend": "cuda",
@@ -484,7 +398,7 @@ def collect_host_gpu_metrics():
     except Exception:
         pass
 
-    # 3. Vulkan tramite vulkaninfo (somma schede distinte non già rilevate)
+    # 2. Vulkan tramite vulkaninfo (somma schede Vulkan distinte)
     try:
         r_vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=3)
         if r_vk.returncode == 0 and r_vk.stdout.strip():
@@ -512,7 +426,9 @@ def collect_host_gpu_metrics():
                         cur_name = ""
             for vk_name, vk_gb in vk_devs.items():
                 already = any(
-                    abs(existing["total_gb"] - vk_gb) < 0.35 for existing in gpus
+                    abs(existing["total_gb"] - vk_gb) < 0.35 and
+                    (vk_name.lower() in existing["name"].lower() or existing["name"].lower() in vk_name.lower())
+                    for existing in gpus
                 )
                 if not already:
                     gpus.append({
