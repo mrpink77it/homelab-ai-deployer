@@ -72,7 +72,66 @@ else
     WEB_TOKEN=$(python3 -c 'import json; print(json.load(open("'"$CONFIG_FILE"'")).get("web_token", ""))')
 fi
 
-# 2. Aggiorna sempre lo script di ripristino al boot
+# 2. Crea SVG in /opt/ramdisk-orchestrator/assets solo se non esistono già (mai sovrascritti)
+HOME_SVG_FILE="${ASSETS_DIR}/home-logo.svg"
+if [ ! -f "$HOME_SVG_FILE" ]; then
+    cat <<'EOF' > "$HOME_SVG_FILE"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="Punto Elettronica Symbol">
+  <circle cx="128" cy="128" r="112" stroke="currentColor" stroke-width="14"/>
+  <path fill="currentColor" fill-rule="evenodd" d="
+    M 128 28
+    A 100 100 0 1 0 228 128
+    A 100 100 0 0 0 128 28 Z
+    M 68 80
+    H 118 V 98 H 86 V 114 H 124 V 132 H 68 Z
+    M 136 60
+    H 190 V 78 H 158 V 96 H 196 V 114 H 136 Z
+    M 78 144
+    H 110 V 162 H 98 V 184 H 124 V 202 H 78 Z
+    M 136 132
+    H 188 V 150 H 156 V 166 H 182 V 184 H 136 Z
+    M 150 192
+    H 184 V 210 H 150 Z
+  "/>
+</svg>
+EOF
+    echo "[OK] Creato ${HOME_SVG_FILE}"
+else
+    echo "[OK] ${HOME_SVG_FILE} esistente: preservato senza sovrascrittura."
+fi
+
+LOGIN_SVG_FILE="${ASSETS_DIR}/login-logo.svg"
+if [ ! -f "$LOGIN_SVG_FILE" ]; then
+    cat <<'EOF' > "$LOGIN_SVG_FILE"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 290" width="420" height="290" fill="none" role="img" aria-label="Punto Elettronica - Experts in Process Control">
+  <g transform="translate(124, 10)" color="#60a5fa">
+    <circle cx="86" cy="86" r="76" stroke="currentColor" stroke-width="10"/>
+    <path fill="currentColor" fill-rule="evenodd" d="
+      M 86 19
+      A 67 67 0 1 0 153 86
+      A 67 67 0 0 0 86 19 Z
+      M 46 54
+      H 80 V 66 H 58 V 77 H 84 V 89 H 46 Z
+      M 92 40
+      H 128 V 52 H 107 V 64 H 132 V 76 H 92 Z
+      M 53 97
+      H 75 V 109 H 66 V 124 H 84 V 136 H 53 Z
+      M 92 89
+      H 126 V 101 H 105 V 112 H 122 V 124 H 92 Z
+      M 102 130
+      H 124 V 142 H 102 Z
+    "/>
+  </g>
+  <text x="210" y="212" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="800" letter-spacing="4">PUNTO ELETTRONICA</text>
+  <text x="210" y="244" text-anchor="middle" fill="#93c5fd" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700" letter-spacing="3">EXPERTS IN PROCESS CONTROL</text>
+</svg>
+EOF
+    echo "[OK] Creato ${LOGIN_SVG_FILE}"
+else
+    echo "[OK] ${LOGIN_SVG_FILE} esistente: preservato senza sovrascrittura."
+fi
+
+# 3. Aggiorna sempre lo script di ripristino al boot
 cat <<'EOF' > "${APP_DIR}/restore_orig.py"
 #!/usr/bin/env python3
 import json
@@ -116,7 +175,7 @@ if __name__ == "__main__":
 EOF
 chmod +x "${APP_DIR}/restore_orig.py"
 
-# 3. Aggiorna sempre il Backend + Frontend Web App
+# 4. Aggiorna sempre il Backend + Frontend Web App
 cat <<'EOF' > "${APP_DIR}/app.py"
 #!/usr/bin/env python3
 import http.server
@@ -138,29 +197,62 @@ CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 BACKUP_DIR = "/var/backups/unsloth-configs"
 ORIG_FILE = os.path.join(BACKUP_DIR, "unsloth_config.orig")
 
-LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="Punto Elettronica Logo">
-  <circle cx="100" cy="100" r="88" fill="none" stroke="currentColor" stroke-width="11"/>
+ICON_ONLY_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="Punto Elettronica Symbol">
+  <circle cx="128" cy="128" r="112" stroke="currentColor" stroke-width="14"/>
   <path fill="currentColor" fill-rule="evenodd" d="
-    M 100 22
-    A 78 78 0 1 0 178 100
-    A 78 78 0 0 0 100 22 Z
-    M 54 62
-    H 92 V 76 H 68 V 88 H 96 V 102 H 54 Z
-    M 106 46
-    H 148 V 60 H 124 V 74 H 152 V 88 H 106 Z
-    M 62 112
-    H 86 V 126 H 76 V 144 H 96 V 158 H 62 Z
-    M 106 102
-    H 146 V 116 H 122 V 128 H 142 V 142 H 106 Z
-    M 118 150
-    H 144 V 164 H 118 Z
+    M 128 28
+    A 100 100 0 1 0 228 128
+    A 100 100 0 0 0 128 28 Z
+    M 68 80
+    H 118 V 98 H 86 V 114 H 124 V 132 H 68 Z
+    M 136 60
+    H 190 V 78 H 158 V 96 H 196 V 114 H 136 Z
+    M 78 144
+    H 110 V 162 H 98 V 184 H 124 V 202 H 78 Z
+    M 136 132
+    H 188 V 150 H 156 V 166 H 182 V 184 H 136 Z
+    M 150 192
+    H 184 V 210 H 150 Z
   "/>
 </svg>"""
 
+LOGIN_WITH_TEXT_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 290" width="420" height="290" fill="none" role="img" aria-label="Punto Elettronica - Experts in Process Control">
+  <g transform="translate(124, 10)" color="#60a5fa">
+    <circle cx="86" cy="86" r="76" stroke="currentColor" stroke-width="10"/>
+    <path fill="currentColor" fill-rule="evenodd" d="
+      M 86 19
+      A 67 67 0 1 0 153 86
+      A 67 67 0 0 0 86 19 Z
+      M 46 54
+      H 80 V 66 H 58 V 77 H 84 V 89 H 46 Z
+      M 92 40
+      H 128 V 52 H 107 V 64 H 132 V 76 H 92 Z
+      M 53 97
+      H 75 V 109 H 66 V 124 H 84 V 136 H 53 Z
+      M 92 89
+      H 126 V 101 H 105 V 112 H 122 V 124 H 92 Z
+      M 102 130
+      H 124 V 142 H 102 Z
+    "/>
+  </g>
+  <text x="210" y="212" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="800" letter-spacing="4">PUNTO ELETTRONICA</text>
+  <text x="210" y="244" text-anchor="middle" fill="#93c5fd" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700" letter-spacing="3">EXPERTS IN PROCESS CONTROL</text>
+</svg>"""
+
+def _read_asset_svg(filename, fallback_svg):
+    p = os.path.join(ASSETS_DIR, filename)
+    if os.path.isfile(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                txt = f.read().strip()
+                if txt:
+                    return txt
+        except OSError:
+            pass
+    return fallback_svg
+
 def _build_ico_bytes(svg_text):
-    # Genera un file ICO valido contenente SVG o PNG/BMP fallback compatibile con i browser
     svg_bytes = svg_text.encode("utf-8")
-    # Header ICO (6 byte) + 1 entry (16 byte) + payload
     header = b"\x00\x00\x01\x00\x01\x00"
     w = 32
     h = 32
@@ -176,8 +268,6 @@ def _build_ico_bytes(svg_text):
         offset & 0xFF, (offset >> 8) & 0xFF, (offset >> 16) & 0xFF, (offset >> 24) & 0xFF
     ])
     return header + entry + svg_bytes
-
-FAVICON_ICO_BYTES = _build_ico_bytes(LOGO_SVG)
 
 def load_config():
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -835,14 +925,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Proxmox RAMDisk & Unsloth Orchestrator</title>
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
-<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="icon" type="image/svg+xml" href="/assets/home-logo.svg">
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#3b82f6; --green:#10b981; --warn:#f59e0b; --red:#ef4444; --brand:#60a5fa; }
   body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
   .container { max-width: 1200px; margin: 0 auto; }
   header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 15px; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
   .brand-title { display: flex; align-items: center; gap: 12px; }
-  .brand-logo { width: 34px; height: 34px; color: var(--brand); flex-shrink: 0; }
+  .brand-logo { width: 38px; height: 38px; color: var(--brand); flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+  .brand-logo svg { width: 100%; height: 100%; display: block; }
   h1 { font-size: 1.35rem; margin: 0; }
   .tabs button { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 16px; border-radius: 6px; cursor: pointer; margin-left: 8px; }
   .tabs button.active { background: var(--accent); border-color: var(--accent); font-weight: 600; }
@@ -865,18 +956,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   input, select { width: 100%; box-sizing: border-box; background: #0f172a; border: 1px solid var(--border); color: var(--text); padding: 8px; border-radius: 6px; }
   pre { background: #020617; border: 1px solid var(--border); padding: 12px; border-radius: 8px; font-size: 0.85rem; overflow-x: auto; color: #a7f3d0; }
   #loginOverlay { position: fixed; inset: 0; background: rgba(2,6,23,0.96); display: flex; align-items: center; justify-content: center; z-index: 999; }
-  .login-box { background: var(--card); padding: 28px; border-radius: 12px; border: 1px solid var(--border); width: 350px; text-align: center; }
-  .login-logo { width: 76px; height: 76px; color: var(--brand); margin: 0 auto 12px auto; display: block; }
+  .login-box { background: var(--card); padding: 28px; border-radius: 12px; border: 1px solid var(--border); width: 390px; text-align: center; }
+  .login-logo { width: 280px; max-width: 100%; height: auto; margin: 0 auto 12px auto; display: flex; align-items: center; justify-content: center; }
+  .login-logo svg { width: 100%; height: auto; display: block; }
   .hidden { display: none !important; }
 </style>
 </head>
 <body>
 <div id="loginOverlay">
   <div class="login-box">
-    <svg class="login-logo" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Logo">
-      <circle cx="100" cy="100" r="88" fill="none" stroke="currentColor" stroke-width="11"/>
-      <path fill="currentColor" fill-rule="evenodd" d="M 100 22 A 78 78 0 1 0 178 100 A 78 78 0 0 0 100 22 Z M 54 62 H 92 V 76 H 68 V 88 H 96 V 102 H 54 Z M 106 46 H 148 V 60 H 124 V 74 H 152 V 88 H 106 Z M 62 112 H 86 V 126 H 76 V 144 H 96 V 158 H 62 Z M 106 102 H 146 V 116 H 122 V 128 H 142 V 142 H 106 Z M 118 150 H 144 V 164 H 118 Z"/>
-    </svg>
+    <div class="login-logo">__LOGIN_SVG__</div>
     <h2 style="margin-top:0">Autenticazione Richiesta</h2>
     <p style="font-size:0.85rem; color:var(--muted)">Inserisci il Web Token di accesso all'orchestratore Proxmox.</p>
     <input type="password" id="tokenInput" placeholder="Web Token..." style="margin-bottom:12px" onkeydown="if(event.key==='Enter') doLogin()">
@@ -888,10 +977,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="container">
   <header>
     <div class="brand-title">
-      <svg class="brand-logo" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Logo">
-        <circle cx="100" cy="100" r="88" fill="none" stroke="currentColor" stroke-width="11"/>
-        <path fill="currentColor" fill-rule="evenodd" d="M 100 22 A 78 78 0 1 0 178 100 A 78 78 0 0 0 100 22 Z M 54 62 H 92 V 76 H 68 V 88 H 96 V 102 H 54 Z M 106 46 H 148 V 60 H 124 V 74 H 152 V 88 H 106 Z M 62 112 H 86 V 126 H 76 V 144 H 96 V 158 H 62 Z M 106 102 H 146 V 116 H 122 V 128 H 142 V 142 H 106 Z M 118 150 H 144 V 164 H 118 Z"/>
-      </svg>
+      <div class="brand-logo">__HOME_SVG__</div>
       <h1>Proxmox RAMDisk & Unsloth Orchestrator</h1>
     </div>
     <div class="tabs">
@@ -1215,6 +1301,11 @@ setInterval(refreshTelemetryOnly, 3000);
 </html>
 """
 
+def render_html_page():
+    home_svg = _read_asset_svg("home-logo.svg", ICON_ONLY_SVG)
+    login_svg = _read_asset_svg("login-logo.svg", LOGIN_WITH_TEXT_SVG)
+    return HTML_PAGE.replace("__HOME_SVG__", home_svg).replace("__LOGIN_SVG__", login_svg)
+
 class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
     def _check_auth(self):
         cfg = load_config()
@@ -1235,7 +1326,8 @@ class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/favicon.ico":
-            body = FAVICON_ICO_BYTES
+            icon_svg = _read_asset_svg("home-logo.svg", ICON_ONLY_SVG)
+            body = _build_ico_bytes(icon_svg)
             self.send_response(200)
             self.send_header("Content-Type", "image/x-icon")
             self.send_header("Content-Length", str(len(body)))
@@ -1243,22 +1335,26 @@ class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if parsed.path == "/logo.svg":
-            custom_svg = os.path.join(ASSETS_DIR, "logo.svg")
-            if os.path.exists(custom_svg):
-                with open(custom_svg, "rb") as f:
-                    body = f.read()
-            else:
-                body = LOGO_SVG.encode("utf-8")
+        if parsed.path in ("/assets/home-logo.svg", "/logo.svg"):
+            body = _read_asset_svg("home-logo.svg", ICON_ONLY_SVG).encode("utf-8")
             self.send_response(200)
-            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/assets/login-logo.svg":
+            body = _read_asset_svg("login-logo.svg", LOGIN_WITH_TEXT_SVG).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
 
         if parsed.path == "/":
-            body = HTML_PAGE.encode("utf-8")
+            body = render_html_page().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1316,7 +1412,7 @@ if __name__ == "__main__":
 EOF
 chmod +x "${APP_DIR}/app.py"
 
-# 4. Gestione unità systemd: aggiorna e ricarica daemon solo se nuove o modificate
+# 5. Gestione unità systemd: aggiorna e ricarica daemon solo se nuove o modificate
 UNIT_CHANGED=false
 
 TMP_ORCH_UNIT=$(mktemp)
@@ -1372,7 +1468,7 @@ else
     echo "[OK] Unità systemd unsloth-config-restore.service invariata."
 fi
 
-# 5. Applica modifiche systemd e riavvia l'applicativo
+# 6. Applica modifiche systemd e riavvia l'applicativo
 if [ "$UNIT_CHANGED" = true ]; then
     systemctl daemon-reload
     systemctl enable ramdisk-orchestrator.service
@@ -1400,4 +1496,5 @@ echo " URL Web UI : http://${HOST_IP}:${PORT}"
 echo " Web Token  : ${WEB_TOKEN}"
 echo " Config file: ${CONFIG_FILE}"
 echo " Backup dir : ${BACKUP_DIR}"
+echo " Assets dir : ${ASSETS_DIR}"
 echo "=================================================================="
