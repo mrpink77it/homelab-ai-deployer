@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 APP_DIR="/opt/ramdisk-orchestrator"
@@ -66,7 +66,9 @@ fi
 # 2. Aggiorna sempre lo script di ripristino al boot
 cat <<'EOF' > "${APP_DIR}/restore_orig.py"
 #!/usr/bin/env python3
-import json, os, subprocess
+import json
+import os
+import subprocess
 
 CONFIG_FILE = "/opt/ramdisk-orchestrator/config.json"
 BACKUP_DIR = "/var/backups/unsloth-configs"
@@ -77,7 +79,7 @@ def main():
         print("Nessuna configurazione originale da ripristinare.")
         return
 
-    with open(CONFIG_FILE, "r") as f:
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
     u = cfg.get("unsloth", {})
@@ -105,7 +107,7 @@ if __name__ == "__main__":
 EOF
 chmod +x "${APP_DIR}/restore_orig.py"
 
-# 3. Aggiorna sempre il Backend + Frontend Web App (con fix sintassi JS \n)
+# 3. Aggiorna sempre il Backend + Frontend Web App
 cat <<'EOF' > "${APP_DIR}/app.py"
 #!/usr/bin/env python3
 import http.server
@@ -125,32 +127,47 @@ BACKUP_DIR = "/var/backups/unsloth-configs"
 ORIG_FILE = os.path.join(BACKUP_DIR, "unsloth_config.orig")
 
 def load_config():
-    with open(CONFIG_FILE, "r") as f:
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
 def save_config(cfg):
-    with open(CONFIG_FILE, "w") as f:
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
 
 def get_dir_size_gb(path):
     if not os.path.exists(path):
         return 0.0
+    seen_targets = set()
     total = 0
-    for dirpath, _, filenames in os.walk(path):
-        for f in filenames:
-            fp = os.path.join(dirpath, f)
-            if not os.path.islink(fp):
-                total += os.path.getsize(fp)
+    for dirpath, _, filenames in os.walk(path, followlinks=False):
+        for fname in filenames:
+            fp = os.path.join(dirpath, fname)
+            try:
+                real_fp = os.path.realpath(fp)
+                if real_fp not in seen_targets and os.path.isfile(real_fp):
+                    seen_targets.add(real_fp)
+                    total += os.path.getsize(real_fp)
+            except OSError:
+                pass
     return round(total / (1024**3), 2)
 
 def classify_model(name):
     n = name.lower()
-    if any(k in n for k in ["embed", "bge-", "nomic", "8b", "7b", "3b", "4b", "mini", "ocr", "audio"]):
+    if any(k in n for k in ["embed", "bge-", "bge_", "nomic", "ocr", "audio", "whisper"]):
         return "embedding_triage"
-    elif any(k in n for k in ["24b", "27b", "32b", "devstral", "architect", "70b"]):
+    elif any(k in n for k in [
+        "architect", "reason", "thinking", "qwq", "deepseek-r1", "r1-",
+        "35b", "32b", "27b", "24b", "70b"
+    ]):
         return "architect"
-    else:
+    elif any(k in n for k in [
+        "coder", "code", "devstral", "mellum", "qwen", "gemma", "llama",
+        "phi", "mistral", "image", "diffusion", "wan", "ti2v",
+        "8b", "7b", "3b", "4b", "2b", "12b", "14b"
+    ]):
         return "coding"
+    else:
+        return "embedding_triage"
 
 def estimate_vram_gb(size_gb, name):
     n = name.lower()
@@ -179,7 +196,7 @@ def discover_models(cfg):
                     if mid and mid not in seen:
                         seen.add(mid)
                         disk_path = ""
-                        size_gb = 4.5
+                        size_gb = 0.0
                         if cache_dir and os.path.exists(cache_dir):
                             clean = mid.replace("/", "--")
                             for d in os.listdir(cache_dir):
@@ -364,7 +381,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .card h2 { font-size: 1.05rem; margin-top: 0; color: #93c5fd; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
   .model-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #283548; font-size: 0.9rem; }
   .model-item:last-child { border-bottom: none; }
-  .badge { font-size: 0.75rem; padding: 2px 6px; border-radius: 4px; background: #334155; color: #cbd5e1; }
+  .badge { font-size: 0.75rem; padding: 2px 6px; border-radius: 4px; background: #334155; color: #cbd5e1; white-space: nowrap; }
   .meters { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
   .bar-bg { background: #0f172a; height: 14px; border-radius: 7px; overflow: hidden; margin-top: 8px; border: 1px solid var(--border); }
   .bar-fill { height: 100%; background: var(--green); transition: width 0.3s, background 0.3s; width: 0%; }
@@ -801,7 +818,7 @@ echo "=================================================================="
 if [ "$IS_NEW_INSTALL" = true ]; then
     echo " INSTALLAZIONE COMPLETATA CON SUCCESSO"
 else
-    echo " AGGIORNAMENTO APPLICATIVO COMPLETATO (CONFIG PRESERVATA)"
+    echo " AGGIORNAMENTO APPLICATIVO COMPLETATO"
 fi
 echo "=================================================================="
 echo " URL Web UI : http://${HOST_IP}:${PORT}"
