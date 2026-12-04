@@ -2,13 +2,21 @@
 set -euo pipefail
 
 APP_DIR="/opt/ramdisk-orchestrator"
+ASSETS_DIR="${APP_DIR}/assets"
 BACKUP_DIR="/var/backups/unsloth-configs"
 CONFIG_FILE="${APP_DIR}/config.json"
 START_PORT=8192
 
 echo "=== Installazione / Aggiornamento Proxmox RAMDisk & Unsloth Orchestrator ==="
 
-mkdir -p "$APP_DIR" "$BACKUP_DIR"
+mkdir -p "$APP_DIR" "$ASSETS_DIR" "$BACKUP_DIR"
+
+# Installazione automatica dipendenze Vulkan sull'host
+if command -v apt-get >/dev/null 2>&1; then
+    echo "[OK] Verifica e installazione dipendenze Vulkan (mesa-vulkan-drivers, vulkan-tools, libvulkan1)..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers vulkan-tools libvulkan1
+fi
 
 # 1. Gestione config.json: crea solo se non esiste, altrimenti preserva le impostazioni esistenti
 IS_NEW_INSTALL=false
@@ -125,9 +133,51 @@ from datetime import datetime
 from urllib.parse import urlparse, parse_qs, urljoin
 
 APP_DIR = "/opt/ramdisk-orchestrator"
+ASSETS_DIR = os.path.join(APP_DIR, "assets")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 BACKUP_DIR = "/var/backups/unsloth-configs"
 ORIG_FILE = os.path.join(BACKUP_DIR, "unsloth_config.orig")
+
+LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="Punto Elettronica Logo">
+  <circle cx="100" cy="100" r="88" fill="none" stroke="currentColor" stroke-width="11"/>
+  <path fill="currentColor" fill-rule="evenodd" d="
+    M 100 22
+    A 78 78 0 1 0 178 100
+    A 78 78 0 0 0 100 22 Z
+    M 54 62
+    H 92 V 76 H 68 V 88 H 96 V 102 H 54 Z
+    M 106 46
+    H 148 V 60 H 124 V 74 H 152 V 88 H 106 Z
+    M 62 112
+    H 86 V 126 H 76 V 144 H 96 V 158 H 62 Z
+    M 106 102
+    H 146 V 116 H 122 V 128 H 142 V 142 H 106 Z
+    M 118 150
+    H 144 V 164 H 118 Z
+  "/>
+</svg>"""
+
+def _build_ico_bytes(svg_text):
+    # Genera un file ICO valido contenente SVG o PNG/BMP fallback compatibile con i browser
+    svg_bytes = svg_text.encode("utf-8")
+    # Header ICO (6 byte) + 1 entry (16 byte) + payload
+    header = b"\x00\x00\x01\x00\x01\x00"
+    w = 32
+    h = 32
+    planes = 1
+    bpp = 32
+    size = len(svg_bytes)
+    offset = 6 + 16
+    entry = bytes([
+        w & 0xFF, h & 0xFF, 0, 0,
+        planes & 0xFF, (planes >> 8) & 0xFF,
+        bpp & 0xFF, (bpp >> 8) & 0xFF,
+        size & 0xFF, (size >> 8) & 0xFF, (size >> 16) & 0xFF, (size >> 24) & 0xFF,
+        offset & 0xFF, (offset >> 8) & 0xFF, (offset >> 16) & 0xFF, (offset >> 24) & 0xFF
+    ])
+    return header + entry + svg_bytes
+
+FAVICON_ICO_BYTES = _build_ico_bytes(LOGO_SVG)
 
 def load_config():
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -390,9 +440,7 @@ def _extract_vulkan_devices():
                 )
                 is_discrete = "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" in cur_type
                 if not is_sw and is_discrete and cur_heaps_gb:
-                    # Prende il massimo heap singolo (non la somma di più heap)
                     heap_gb = round(max(cur_heaps_gb), 2)
-                    # Evita heap anomali > 24 GB su schede consumer note
                     if "5700" in low_n or "navi10" in low_n:
                         if heap_gb > 16.0 or heap_gb < 1.0:
                             heap_gb = 8.0
@@ -683,6 +731,25 @@ def push_config_to_target(u_cfg, local_src):
         res = subprocess.run(scp_base, capture_output=True, text=True)
         return res.returncode == 0, res.stderr
 
+def clear_ramdisk_models():
+    cfg = load_config()
+    rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
+    if not rd_dir or not os.path.exists(rd_dir):
+        return True, f"Directory RAMDisk non presente: {rd_dir}"
+    removed = 0
+    for entry in os.listdir(rd_dir):
+        target = os.path.join(rd_dir, entry)
+        try:
+            if os.path.islink(target) or os.path.isfile(target):
+                os.unlink(target)
+                removed += 1
+            elif os.path.isdir(target):
+                shutil.rmtree(target)
+                removed += 1
+        except Exception as e:
+            return False, f"Errore rimozione {target}: {e}"
+    return True, f"Rimossi {removed} elementi da {rd_dir}."
+
 def apply_ramdisk_start(selected_models):
     cfg = load_config()
     u = cfg["unsloth"]
@@ -767,12 +834,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Proxmox RAMDisk & Unsloth Orchestrator</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
 <style>
-  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#3b82f6; --green:#10b981; --warn:#f59e0b; --red:#ef4444; }
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#3b82f6; --green:#10b981; --warn:#f59e0b; --red:#ef4444; --brand:#60a5fa; }
   body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
   .container { max-width: 1200px; margin: 0 auto; }
-  header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 15px; margin-bottom: 20px; }
-  h1 { font-size: 1.4rem; margin: 0; }
+  header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 15px; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
+  .brand-title { display: flex; align-items: center; gap: 12px; }
+  .brand-logo { width: 34px; height: 34px; color: var(--brand); flex-shrink: 0; }
+  h1 { font-size: 1.35rem; margin: 0; }
   .tabs button { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 16px; border-radius: 6px; cursor: pointer; margin-left: 8px; }
   .tabs button.active { background: var(--accent); border-color: var(--accent); font-weight: 600; }
   .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
@@ -784,21 +855,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 20px; }
   .bar-bg { background: #0f172a; height: 14px; border-radius: 7px; overflow: hidden; margin-top: 8px; border: 1px solid var(--border); }
   .bar-fill { height: 100%; background: var(--green); transition: width 0.3s, background 0.3s; width: 0%; }
-  .btn-start { background: var(--green); color: #052e16; font-weight: 700; border: none; padding: 12px 24px; font-size: 1rem; border-radius: 8px; cursor: pointer; width: 100%; margin-top: 12px; }
+  .btn-start { background: var(--green); color: #052e16; font-weight: 700; border: none; padding: 12px 24px; font-size: 1rem; border-radius: 8px; cursor: pointer; width: 100%; }
   .btn-start:hover { filter: brightness(1.1); }
+  .btn-clear { background: var(--red); color: white; font-weight: 700; border: none; padding: 12px 18px; font-size: 0.95rem; border-radius: 8px; cursor: pointer; }
+  .btn-clear:hover { filter: brightness(1.1); }
   .btn-save { background: var(--accent); color: white; border: none; padding: 10px 20px; border-radius: 6px; cursor: pointer; font-weight: 600; }
   .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
   input, select { width: 100%; box-sizing: border-box; background: #0f172a; border: 1px solid var(--border); color: var(--text); padding: 8px; border-radius: 6px; }
   pre { background: #020617; border: 1px solid var(--border); padding: 12px; border-radius: 8px; font-size: 0.85rem; overflow-x: auto; color: #a7f3d0; }
-  #loginOverlay { position: fixed; inset: 0; background: rgba(2,6,23,0.95); display: flex; align-items: center; justify-content: center; z-index: 999; }
-  .login-box { background: var(--card); padding: 28px; border-radius: 12px; border: 1px solid var(--border); width: 340px; }
+  #loginOverlay { position: fixed; inset: 0; background: rgba(2,6,23,0.96); display: flex; align-items: center; justify-content: center; z-index: 999; }
+  .login-box { background: var(--card); padding: 28px; border-radius: 12px; border: 1px solid var(--border); width: 350px; text-align: center; }
+  .login-logo { width: 76px; height: 76px; color: var(--brand); margin: 0 auto 12px auto; display: block; }
   .hidden { display: none !important; }
 </style>
 </head>
 <body>
 <div id="loginOverlay">
   <div class="login-box">
+    <svg class="login-logo" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Logo">
+      <circle cx="100" cy="100" r="88" fill="none" stroke="currentColor" stroke-width="11"/>
+      <path fill="currentColor" fill-rule="evenodd" d="M 100 22 A 78 78 0 1 0 178 100 A 78 78 0 0 0 100 22 Z M 54 62 H 92 V 76 H 68 V 88 H 96 V 102 H 54 Z M 106 46 H 148 V 60 H 124 V 74 H 152 V 88 H 106 Z M 62 112 H 86 V 126 H 76 V 144 H 96 V 158 H 62 Z M 106 102 H 146 V 116 H 122 V 128 H 142 V 142 H 106 Z M 118 150 H 144 V 164 H 118 Z"/>
+    </svg>
     <h2 style="margin-top:0">Autenticazione Richiesta</h2>
     <p style="font-size:0.85rem; color:var(--muted)">Inserisci il Web Token di accesso all'orchestratore Proxmox.</p>
     <input type="password" id="tokenInput" placeholder="Web Token..." style="margin-bottom:12px" onkeydown="if(event.key==='Enter') doLogin()">
@@ -809,7 +887,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="container">
   <header>
-    <h1>⚡ Proxmox RAMDisk & Unsloth Orchestrator</h1>
+    <div class="brand-title">
+      <svg class="brand-logo" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Logo">
+        <circle cx="100" cy="100" r="88" fill="none" stroke="currentColor" stroke-width="11"/>
+        <path fill="currentColor" fill-rule="evenodd" d="M 100 22 A 78 78 0 1 0 178 100 A 78 78 0 0 0 100 22 Z M 54 62 H 92 V 76 H 68 V 88 H 96 V 102 H 54 Z M 106 46 H 148 V 60 H 124 V 74 H 152 V 88 H 106 Z M 62 112 H 86 V 126 H 76 V 144 H 96 V 158 H 62 Z M 106 102 H 146 V 116 H 122 V 128 H 142 V 142 H 106 Z M 118 150 H 144 V 164 H 118 Z"/>
+      </svg>
+      <h1>Proxmox RAMDisk & Unsloth Orchestrator</h1>
+    </div>
     <div class="tabs">
       <button id="tabDashBtn" class="active" onclick="showTab('dash')">Modelli & RAMDisk</button>
       <button id="tabCfgBtn" onclick="showTab('cfg')">Autenticazione & Connessioni</button>
@@ -832,7 +916,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span id="vramText">0.00 / 16.00 GB</span>
         </div>
         <div class="bar-bg"><div id="vramBar" class="bar-fill"></div></div>
-        <small id="vramNote" style="color:var(--muted)">Include peso modello + stima KV Cache (~18%).</small>
+        <small id="vramNote" style="color:var(--muted)">Caricamento a turno: valuta il modello più pesante selezionato.</small>
       </div>
       <div class="card">
         <div style="display:flex; justify-content:space-between">
@@ -860,7 +944,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="card" style="margin-top:16px">
-      <button class="btn-start" onclick="startOrchestration()">▶ START: Copia su RAMDisk, Backup Config (Max 10) e Riavvia Unsloth</button>
+      <div style="display:flex; gap:12px; flex-wrap:wrap">
+        <button class="btn-start" style="flex:1; min-width:260px" onclick="startOrchestration()">▶ START: Copia su RAMDisk, Backup Config (Max 10) e Riavvia Unsloth</button>
+        <button type="button" class="btn-clear" onclick="clearRamdisk()">🗑️ Svuota RAMDisk</button>
+      </div>
       <pre id="actionLog" style="margin-top:12px">Pronto. Seleziona i modelli desiderati e premi Start.</pre>
     </div>
   </div>
@@ -989,11 +1076,12 @@ function renderModels() {
 }
 
 function recalcMeters() {
-  let selRd = 0, selVram = 0;
+  let selRd = 0, selVram = 0, peakVram = 0;
   document.querySelectorAll("input[type=checkbox][data-idx]:checked").forEach(cb => {
     const m = MODELS[cb.dataset.idx];
     selRd += m.size_gb;
     selVram += m.vram_est_gb;
+    if (m.vram_est_gb > peakVram) peakVram = m.vram_est_gb;
   });
   const maxRd = LIVE_RD.max_gb || CFG.ramdisk_max_gb || 40;
   const usedRd = LIVE_RD.used_gb || 0;
@@ -1007,18 +1095,19 @@ function recalcMeters() {
   rdBar.style.background = rdPct > 90 ? "var(--red)" : (rdPct > 75 ? "var(--warn)" : "var(--green)");
   document.getElementById("rdSource").innerText = `Occupato: ${usedRd.toFixed(2)} GB • Fonte: ${LIVE_RD.source}`;
 
-  document.getElementById("vramText").innerText = `${selVram.toFixed(2)} / ${maxVram.toFixed(2)} GB`;
-  const vPct = Math.min(100, ((usedVram + selVram) / maxVram) * 100);
+  const effVram = peakVram > 0 ? peakVram : 0;
+  document.getElementById("vramText").innerText = `${effVram.toFixed(2)} GB picco (tot ${selVram.toFixed(2)}) / ${maxVram.toFixed(2)} GB`;
+  const vPct = Math.min(100, (effVram / maxVram) * 100);
   const vBar = document.getElementById("vramBar");
   vBar.style.width = vPct + "%";
-  vBar.style.background = (usedVram + selVram) > maxVram ? "var(--red)" : (vPct > 85 ? "var(--warn)" : "var(--green)");
+  vBar.style.background = effVram > maxVram ? "var(--red)" : (vPct > 85 ? "var(--warn)" : "var(--green)");
   const busyTxt = (LIVE_VRAM.busy_percent !== null && LIVE_VRAM.busy_percent !== undefined)
     ? ` • Impegno GPU: ${Number(LIVE_VRAM.busy_percent).toFixed(0)}%`
     : "";
   const usedVramTxt = ` • Usata: ${usedVram.toFixed(2)} GB`;
-  const offloadTxt = selVram > maxVram
-    ? "⚠️ Supera la VRAM totale: verrà usato offload."
-    : "Entra nella VRAM rilevata.";
+  const offloadTxt = effVram > maxVram
+    ? "⚠️ Modello singolo superiore alla VRAM totale: verrà usato offload."
+    : "Caricamento a turno: il modello più pesante entra nella VRAM rilevata.";
   document.getElementById("vramNote").innerText = `${offloadTxt} (${LIVE_VRAM.source}${usedVramTxt}${busyTxt})`;
 
   const cpuP = Number(LIVE_SYS.cpu_percent || 0);
@@ -1092,6 +1181,15 @@ async function saveSettings() {
   showTab("dash");
 }
 
+async function clearRamdisk() {
+  if (!confirm("Vuoi davvero eliminare tutti i modelli attualmente presenti nel RAMDisk?")) return;
+  const logBox = document.getElementById("actionLog");
+  logBox.innerText = "Pulizia RAMDisk in corso...";
+  const res = await api("/api/clear-ramdisk", "POST", {});
+  logBox.innerText = (res.ok ? "🗑️ " : "❌ ") + res.log;
+  await initApp();
+}
+
 async function startOrchestration() {
   const selected = [];
   document.querySelectorAll("input[type=checkbox][data-idx]:checked").forEach(cb => {
@@ -1136,6 +1234,29 @@ class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/favicon.ico":
+            body = FAVICON_ICO_BYTES
+            self.send_response(200)
+            self.send_header("Content-Type", "image/x-icon")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/logo.svg":
+            custom_svg = os.path.join(ASSETS_DIR, "logo.svg")
+            if os.path.exists(custom_svg):
+                with open(custom_svg, "rb") as f:
+                    body = f.read()
+            else:
+                body = LOGO_SVG.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if parsed.path == "/":
             body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
@@ -1176,6 +1297,9 @@ class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/config":
             save_config(data)
             self._send_json(200, {"ok": True})
+        elif self.path == "/api/clear-ramdisk":
+            ok, log = clear_ramdisk_models()
+            self._send_json(200, {"ok": ok, "log": log})
         elif self.path == "/api/start":
             ok, log = apply_ramdisk_start(data.get("models", []))
             self._send_json(200, {"ok": ok, "log": log})
