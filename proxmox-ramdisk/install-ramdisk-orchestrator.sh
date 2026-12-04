@@ -1094,4 +1094,186 @@ async function saveSettings() {
 
 async function startOrchestration() {
   const selected = [];
-  document.querySelectorAll("input[type=checkbox][data-idx]:
+  document.querySelectorAll("input[type=checkbox][data-idx]:checked").forEach(cb => {
+    selected.push(MODELS[cb.dataset.idx]);
+  });
+  if (selected.length === 0) {
+    alert("Seleziona almeno un modello prima di premere Start.");
+    return;
+  }
+  const logBox = document.getElementById("actionLog");
+  logBox.innerText = "Esecuzione in corso: copia modelli in RAMDisk, backup configurazione e riavvio Unsloth...";
+  const res = await api("/api/start", "POST", { models: selected });
+  logBox.innerText = (res.ok ? "✅ COMPLETATO:\n" : "❌ ERRORE:\n") + res.log;
+  await initApp();
+}
+
+if (TOKEN) {
+  initApp().then(() => document.getElementById("loginOverlay").classList.add("hidden")).catch(() => {});
+}
+setInterval(refreshTelemetryOnly, 3000);
+</script>
+</body>
+</html>
+"""
+
+class OrchestratorHandler(http.server.BaseHTTPRequestHandler):
+    def _check_auth(self):
+        cfg = load_config()
+        token = self.headers.get("X-Auth-Token", "")
+        if not token:
+            qs = parse_qs(urlparse(self.path).query)
+            token = qs.get("token", [""])[0]
+        return token == cfg.get("web_token")
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if not self._check_auth():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+
+        if parsed.path == "/api/state":
+            cfg = load_config()
+            models = discover_models(cfg)
+            telemetry = get_realtime_telemetry(cfg)
+            self._send_json(200, {
+                "config": cfg,
+                "models": models,
+                "ramdisk_used_gb": telemetry["ramdisk"]["used_gb"],
+                "ramdisk": telemetry["ramdisk"],
+                "vram": telemetry["vram"],
+                "telemetry": telemetry
+            })
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self._check_auth():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+        data = json.loads(raw)
+
+        if self.path == "/api/config":
+            save_config(data)
+            self._send_json(200, {"ok": True})
+        elif self.path == "/api/start":
+            ok, log = apply_ramdisk_start(data.get("models", []))
+            self._send_json(200, {"ok": ok, "log": log})
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+if __name__ == "__main__":
+    cfg = load_config()
+    port = int(cfg.get("web_port", 8192))
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.TCPServer(("0.0.0.0", port), OrchestratorHandler) as httpd:
+        print(f"RAMDisk Orchestrator in ascolto su porta {port}")
+        httpd.serve_forever()
+EOF
+chmod +x "${APP_DIR}/app.py"
+
+# 4. Gestione unità systemd: aggiorna e ricarica daemon solo se nuove o modificate
+UNIT_CHANGED=false
+
+TMP_ORCH_UNIT=$(mktemp)
+cat <<EOF > "$TMP_ORCH_UNIT"
+[Unit]
+Description=Proxmox RAMDisk & Unsloth Web Orchestrator
+After=network.target mnt-ramdisk.mount ramdisk-init.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${APP_DIR}/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+ORCH_UNIT_PATH="/etc/systemd/system/ramdisk-orchestrator.service"
+if [ ! -f "$ORCH_UNIT_PATH" ] || ! cmp -s "$TMP_ORCH_UNIT" "$ORCH_UNIT_PATH"; then
+    mv "$TMP_ORCH_UNIT" "$ORCH_UNIT_PATH"
+    chmod 644 "$ORCH_UNIT_PATH"
+    UNIT_CHANGED=true
+    echo "[OK] Unità systemd ramdisk-orchestrator.service creata/aggiornata."
+else
+    rm -f "$TMP_ORCH_UNIT"
+    echo "[OK] Unità systemd ramdisk-orchestrator.service invariata."
+fi
+
+TMP_RESTORE_UNIT=$(mktemp)
+cat <<EOF > "$TMP_RESTORE_UNIT"
+[Unit]
+Description=Ripristina configurazione originale Unsloth al riavvio
+Before=pve-guests.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 ${APP_DIR}/restore_orig.py
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+RESTORE_UNIT_PATH="/etc/systemd/system/unsloth-config-restore.service"
+if [ ! -f "$RESTORE_UNIT_PATH" ] || ! cmp -s "$TMP_RESTORE_UNIT" "$RESTORE_UNIT_PATH"; then
+    mv "$TMP_RESTORE_UNIT" "$RESTORE_UNIT_PATH"
+    chmod 644 "$RESTORE_UNIT_PATH"
+    UNIT_CHANGED=true
+    echo "[OK] Unità systemd unsloth-config-restore.service creata/aggiornata."
+else
+    rm -f "$TMP_RESTORE_UNIT"
+    echo "[OK] Unità systemd unsloth-config-restore.service invariata."
+fi
+
+# 5. Applica modifiche systemd e riavvia l'applicativo
+if [ "$UNIT_CHANGED" = true ]; then
+    systemctl daemon-reload
+    systemctl enable ramdisk-orchestrator.service
+    systemctl enable unsloth-config-restore.service
+fi
+
+if systemctl is-active --quiet ramdisk-orchestrator.service; then
+    systemctl restart ramdisk-orchestrator.service
+    echo "[OK] Servizio ramdisk-orchestrator.service riavviato con il nuovo codice."
+else
+    systemctl start ramdisk-orchestrator.service
+    echo "[OK] Servizio ramdisk-orchestrator.service avviato."
+fi
+
+HOST_IP=$(hostname -I | awk '{print $1}')
+echo ""
+echo "=================================================================="
+if [ "$IS_NEW_INSTALL" = true ]; then
+    echo " INSTALLAZIONE COMPLETATA CON SUCCESSO"
+else
+    echo " AGGIORNAMENTO APPLICATIVO COMPLETATO (CONFIG PRESERVATA)"
+fi
+echo "=================================================================="
+echo " URL Web UI : http://${HOST_IP}:${PORT}"
+echo " Web Token  : ${WEB_TOKEN}"
+echo " Config file: ${CONFIG_FILE}"
+echo " Backup dir : ${BACKUP_DIR}"
+echo "=================================================================="
