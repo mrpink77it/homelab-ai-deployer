@@ -398,7 +398,7 @@ def collect_host_gpu_metrics():
     except Exception:
         pass
 
-    # 2. Vulkan tramite vulkaninfo (somma schede Vulkan distinte)
+    # 2. Vulkan tramite vulkaninfo (somma schede Vulkan distinte, escludendo CPU/software)
     try:
         r_vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=3)
         if r_vk.returncode == 0 and r_vk.stdout.strip():
@@ -425,9 +425,11 @@ def collect_host_gpu_metrics():
                         vk_devs[cur_name] = max(vk_devs.get(cur_name, 0.0), round(gb_v, 2))
                         cur_name = ""
             for vk_name, vk_gb in vk_devs.items():
+                low_n = vk_name.lower()
+                if "llvmpipe" in low_n or "lavapipe" in low_n or "swiftshader" in low_n:
+                    continue
                 already = any(
-                    abs(existing["total_gb"] - vk_gb) < 0.35 and
-                    (vk_name.lower() in existing["name"].lower() or existing["name"].lower() in vk_name.lower())
+                    existing["backend"] == "cuda" and abs(existing["total_gb"] - vk_gb) < 0.35 and "nvidia" in low_n
                     for existing in gpus
                 )
                 if not already:
