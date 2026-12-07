@@ -20,7 +20,7 @@ DEFAULT_WEB_PORT="${WEB_PORT:-8192}"
 DEFAULT_CTID="${TARGET_CTID:-107}"
 DEFAULT_ENDPOINT="${ENDPOINT_URL:-http://192.168.1.217:8888/v1}"
 DEFAULT_CONFIG_PATH_IN_CT="${CONFIG_PATH_IN_CT:-/opt/unsloth.env}"
-DEFAULT_SERVICE_NAME="${SERVICE_NAME:-unsloth-studio}"
+DEFAULT_SERVICE_NAME="${SERVICE_NAME:-unsloth}"
 DEFAULT_RAMDISK_MAX_GB="${RAMDISK_MAX_GB:-40}"
 DEFAULT_GPU_VRAM_MAX_GB="${GPU_VRAM_MAX_GB:-16}"
 
@@ -191,8 +191,8 @@ done
 
 ensure_orchestrator_files() {
   step_main "Preparazione directory e file di RAMDisk Orchestrator"
-  mkdir -p "$ORCH_DIR" /mnt/ramdisk/models /mnt/ramdisk/workspace
-  dbg "Directory verificate: $ORCH_DIR, /mnt/ramdisk/models, /mnt/ramdisk/workspace"
+  mkdir -p "$ORCH_DIR" /mnt/ramdisk/models /mnt/ramdisk/workspace /var/backups/unsloth-configs
+  dbg "Directory verificate: $ORCH_DIR, /mnt/ramdisk/models, /mnt/ramdisk/workspace, /var/backups/unsloth-configs"
 
   if [[ ! -f "$ORCH_CFG" ]]; then
     log_absent "File $ORCH_CFG non trovato: generazione nuova configurazione."
@@ -206,19 +206,30 @@ ensure_orchestrator_files() {
 
     cat > "$ORCH_CFG" <<EOF
 {
-  "web_port": ${DEFAULT_WEB_PORT},
+  "listen_host": "0.0.0.0",
+  "listen_port": ${DEFAULT_WEB_PORT},
   "web_token": "${gen_token}",
-  "target_ctid": ${DEFAULT_CTID},
-  "endpoint_url": "${DEFAULT_ENDPOINT}",
-  "vram_endpoint_url": "",
-  "config_path_in_ct": "${DEFAULT_CONFIG_PATH_IN_CT}",
-  "service_name": "${DEFAULT_SERVICE_NAME}",
-  "ramdisk_dir": "/mnt/ramdisk",
   "ramdisk_models_dir": "/mnt/ramdisk/models",
+  "backup_dir": "/var/backups/unsloth-configs",
+  "max_backups": 10,
   "ramdisk_max_gb": ${DEFAULT_RAMDISK_MAX_GB},
-  "gpu_vram_max_gb": ${DEFAULT_GPU_VRAM_MAX_GB}
+  "gpu_vram_max_gb": ${DEFAULT_GPU_VRAM_MAX_GB},
+  "unsloth": {
+    "transport": "pct",
+    "ctid": "${DEFAULT_CTID}",
+    "endpoint_url": "${DEFAULT_ENDPOINT}",
+    "api_token": "",
+    "config_path_in_ct": "${DEFAULT_CONFIG_PATH_IN_CT}",
+    "service_name": "${DEFAULT_SERVICE_NAME}",
+    "hf_cache_host_path": "/rpool/data/subvol-${DEFAULT_CTID}-disk-0/opt/unsloth_data/huggingface/hub",
+    "ssh_user": "root",
+    "ssh_host": "",
+    "ssh_port": 22,
+    "ssh_password": ""
+  }
 }
 EOF
+    chmod 600 "$ORCH_CFG"
     step_sub "Creato $ORCH_CFG con token generato"
   else
     step_sub "Preservato $ORCH_CFG esistente e allineate chiavi predefinite"
@@ -228,16 +239,25 @@ import json
 path = "${ORCH_CFG}"
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
-data.setdefault("web_port", ${DEFAULT_WEB_PORT})
-data.setdefault("target_ctid", ${DEFAULT_CTID})
-data.setdefault("endpoint_url", "${DEFAULT_ENDPOINT}")
-data.setdefault("vram_endpoint_url", "")
-data.setdefault("config_path_in_ct", "${DEFAULT_CONFIG_PATH_IN_CT}")
-data.setdefault("service_name", "${DEFAULT_SERVICE_NAME}")
-data.setdefault("ramdisk_dir", "/mnt/ramdisk")
+data.setdefault("listen_host", "0.0.0.0")
+data.setdefault("listen_port", ${DEFAULT_WEB_PORT})
 data.setdefault("ramdisk_models_dir", "/mnt/ramdisk/models")
+data.setdefault("backup_dir", "/var/backups/unsloth-configs")
+data.setdefault("max_backups", 10)
 data.setdefault("ramdisk_max_gb", ${DEFAULT_RAMDISK_MAX_GB})
 data.setdefault("gpu_vram_max_gb", ${DEFAULT_GPU_VRAM_MAX_GB})
+u = data.setdefault("unsloth", {})
+u.setdefault("transport", "pct")
+u.setdefault("ctid", "${DEFAULT_CTID}")
+u.setdefault("endpoint_url", "${DEFAULT_ENDPOINT}")
+u.setdefault("api_token", "")
+u.setdefault("config_path_in_ct", "${DEFAULT_CONFIG_PATH_IN_CT}")
+u.setdefault("service_name", "${DEFAULT_SERVICE_NAME}")
+u.setdefault("hf_cache_host_path", "/rpool/data/subvol-${DEFAULT_CTID}-disk-0/opt/unsloth_data/huggingface/hub")
+u.setdefault("ssh_user", "root")
+u.setdefault("ssh_host", "")
+u.setdefault("ssh_port", 22)
+u.setdefault("ssh_password", "")
 with open(path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 PYEOF
@@ -246,161 +266,491 @@ PYEOF
   local tmp_app
   tmp_app="$(mktemp)"
   cat > "$tmp_app" <<'PYEOF'
+#!/usr/bin/env python3
+import glob
+import http.server
 import json
 import os
+import shutil
+import socketserver
 import subprocess
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+import tempfile
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlparse
 
-CFG_PATH = "/opt/ramdisk-orchestrator/config.json"
+CONFIG_PATH = Path("/opt/ramdisk-orchestrator/config.json")
 
 
-def load_cfg():
-    with open(CFG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+def load_config():
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg.setdefault("listen_host", "0.0.0.0")
+    cfg.setdefault("listen_port", 8192)
+    cfg.setdefault("web_token", "")
+    cfg.setdefault("ramdisk_models_dir", "/mnt/ramdisk/models")
+    cfg.setdefault("backup_dir", "/var/backups/unsloth-configs")
+    cfg.setdefault("max_backups", 10)
+    cfg.setdefault("ramdisk_max_gb", 40)
+    cfg.setdefault("gpu_vram_max_gb", 16)
+    u = cfg.setdefault("unsloth", {})
+    u.setdefault("transport", "pct")
+    u.setdefault("ctid", "107")
+    u.setdefault("endpoint_url", "http://192.168.1.217:8888/v1")
+    u.setdefault("api_token", "")
+    u.setdefault("config_path_in_ct", "/opt/unsloth.env")
+    u.setdefault("service_name", "unsloth")
+    u.setdefault("hf_cache_host_path", "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub")
+    u.setdefault("ssh_user", "root")
+    u.setdefault("ssh_host", "")
+    u.setdefault("ssh_port", 22)
+    u.setdefault("ssh_password", "")
+    return cfg
+
+
+def save_config(cfg):
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    os.chmod(CONFIG_PATH, 0o600)
+
+
+def run_cmd(cmd):
+    return subprocess.run(cmd, text=True, capture_output=True)
+
+
+def get_dir_size_gb(path_str):
+    p = Path(path_str)
+    if not p.exists():
+        return 0.0
+    seen_inodes = set()
+    total_bytes = 0
+    for root, _, files in os.walk(p, followlinks=False):
+        for name in files:
+            fp = Path(root) / name
+            try:
+                st = os.stat(fp, follow_symlinks=True)
+                key = (st.st_dev, st.st_ino)
+                if st.st_ino != 0 and key in seen_inodes:
+                    continue
+                if st.st_ino != 0:
+                    seen_inodes.add(key)
+                total_bytes += st.st_size
+            except OSError:
+                continue
+    return round(total_bytes / (1024 ** 3), 2)
 
 
 def get_ramdisk_stats(cfg):
-    rd_dir = cfg.get("ramdisk_dir", "/mnt/ramdisk")
-    fallback_max = float(cfg.get("ramdisk_max_gb", 40))
+    rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
+    max_gb = float(cfg.get("ramdisk_max_gb", 40))
+    used_gb = get_dir_size_gb(rd_dir)
     try:
-        st = os.statvfs(rd_dir)
-        total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 2)
-        free_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 2)
-        used_gb = round(max(0.0, total_gb - free_gb), 2)
-        return {"total_gb": total_gb, "used_gb": used_gb, "free_gb": free_gb, "source": "statvfs"}
-    except Exception:
-        return {"total_gb": fallback_max, "used_gb": 0.0, "free_gb": fallback_max, "source": "config"}
+        st = os.statvfs("/mnt/ramdisk")
+        total_fs_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 2)
+        free_fs_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 2)
+    except OSError:
+        total_fs_gb = max_gb
+        free_fs_gb = max(0.0, round(max_gb - used_gb, 2))
+    return {
+        "models_dir": rd_dir,
+        "used_gb": used_gb,
+        "max_gb": max_gb,
+        "total_fs_gb": total_fs_gb,
+        "free_fs_gb": free_fs_gb,
+    }
 
 
-def update_env_file_in_ct(ctid, env_path, updates):
-    py_script = f"""
-import os
-path = {env_path!r}
-updates = {updates!r}
-os.makedirs(os.path.dirname(path) or "/", exist_ok=True)
-lines = []
-if os.path.exists(path):
-    with open(path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
-seen = set()
-out = []
-for line in lines:
-    stripped = line.strip()
-    if "=" in stripped and not stripped.startswith("#"):
-        key = stripped.split("=", 1)[0].strip()
-        if key in updates:
-            out.append(f"{{key}}={{updates[key]}}")
-            seen.add(key)
-            continue
-    out.append(line)
-for k, v in updates.items():
-    if k not in seen:
-        out.append(f"{{k}}={{v}}")
-with open(path, "w", encoding="utf-8") as f:
-    f.write("\\n".join(out) + "\\n")
-print("UPDATED", path)
-"""
-    cmd = ["pct", "exec", str(ctid), "--", "python3", "-c", py_script]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+def classify_model(model_id):
+    low = model_id.lower()
+    if any(k in low for k in ["embed", "bge", "e5", "nomic", "rerank", "triage", "mini", "0.5b", "0.6b", "1.5b"]):
+        return "Embedding & Fast Triage"
+    if any(k in low for k in ["coder", "code", "devstral", "qwen2.5-coder", "deepseek-coder", "starcoder"]):
+        return "Coding"
+    return "System Architect & Ragionamento"
+
+
+def _scan_cache_dir(cache_path, source_label):
+    found = {}
+    if not cache_path:
+        return found
+    p = Path(cache_path)
+    if not p.exists():
+        return found
+    for entry in sorted(p.iterdir(), key=lambda x: x.name):
+        if entry.name.startswith("models--"):
+            mid = entry.name[len("models--"):].replace("--", "/")
+            sz = get_dir_size_gb(str(entry))
+            found[mid] = {
+                "id": mid,
+                "size_gb": sz,
+                "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
+                "role": classify_model(mid),
+                "source": source_label,
+                "cache_dir": str(entry),
+            }
+    return found
+
+
+def discover_models(cfg):
+    models_map = {}
+    u = cfg["unsloth"]
+
+    # 1. Cache locale RAMDisk
+    models_map.update(_scan_cache_dir(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"), "ramdisk"))
+
+    # 2. Cache host / subvol se presente
+    for mid, info in _scan_cache_dir(u.get("hf_cache_host_path", ""), "host_cache").items():
+        if mid not in models_map:
+            models_map[mid] = info
+
+    # 3. Endpoint API OpenAI-compatibile se raggiungibile
+    ep = u.get("endpoint_url", "").rstrip("/")
+    if ep:
+        req = urllib.request.Request(f"{ep}/models")
+        if u.get("api_token"):
+            req.add_header("Authorization", f"Bearer {u['api_token']}")
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for item in data.get("data", []):
+                    mid = item.get("id")
+                    if mid and mid not in models_map:
+                        models_map[mid] = {
+                            "id": mid,
+                            "size_gb": 0.0,
+                            "vram_est_gb": 4.0,
+                            "role": classify_model(mid),
+                            "source": "api",
+                            "cache_dir": "",
+                        }
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            pass
+
+    return list(models_map.values())
+
+
+def _exec_in_ct(u, command_str):
+    transport = u.get("transport", "pct")
+    if transport == "ssh" and u.get("ssh_host"):
+        ssh_host = u["ssh_host"]
+        ssh_user = u.get("ssh_user", "root")
+        ssh_port = str(u.get("ssh_port", 22))
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "ConnectTimeout=5",
+            "-p", ssh_port,
+            f"{ssh_user}@{ssh_host}",
+            command_str,
+        ]
+        return run_cmd(cmd)
+    ctid = str(u.get("ctid", "107"))
+    return run_cmd(["pct", "exec", ctid, "--", "bash", "-c", command_str])
+
+
+def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
+    u = cfg["unsloth"]
+    rd_models = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
+    rd_models.mkdir(parents=True, exist_ok=True)
+    host_cache = Path(u.get("hf_cache_host_path", ""))
+
+    logs = []
+    copied = []
+    removed = []
+
+    selected_set = set(selected_models or [])
+    for mid in selected_set:
+        safe_name = "models--" + mid.replace("/", "--")
+        dst = rd_models / safe_name
+        src = host_cache / safe_name if str(host_cache) else None
+        if src and src.exists() and not dst.exists():
+            shutil.copytree(src, dst, symlinks=True)
+            copied.append(mid)
+            logs.append(f"Copiato in RAMDisk: {mid}")
+        else:
+            logs.append(f"Modello selezionato per RAMDisk: {mid}")
+
+    if clean_unselected and rd_models.exists():
+        for entry in rd_models.iterdir():
+            if entry.name.startswith("models--"):
+                mid = entry.name[len("models--"):].replace("--", "/")
+                if mid not in selected_set:
+                    if entry.is_symlink() or entry.is_file():
+                        entry.unlink()
+                    else:
+                        shutil.rmtree(entry)
+                    removed.append(mid)
+                    logs.append(f"Rimosso da RAMDisk (non selezionato): {mid}")
+
+    env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
+    svc_name = u.get("service_name", "unsloth")
+    active_list = ",".join(sorted(selected_set))
+    remote_cmd = (
+        f"mkdir -p \"$(dirname '{env_path}')\" && "
+        f"touch '{env_path}' && "
+        f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS)=' '{env_path}' > '{env_path}.tmp' || true; "
+        f"{{ cat '{env_path}.tmp'; echo 'HF_HUB_CACHE=/mnt/ramdisk/models'; echo 'RAMDISK_ACTIVE=1'; echo \"RAMDISK_MODELS={active_list}\"; }} > '{env_path}' && "
+        f"rm -f '{env_path}.tmp' && "
+        f"(systemctl restart '{svc_name}' 2>/dev/null || service '{svc_name}' restart 2>/dev/null || true)"
+    )
+    res = _exec_in_ct(u, remote_cmd)
     if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "pct exec error")
-    return res.stdout.strip()
+        logs.append(f"Avviso esecuzione nel CT ({svc_name}): {res.stderr.strip() or res.stdout.strip()}")
+    else:
+        logs.append(f"Aggiornato {env_path} e riavviato servizio {svc_name}")
+
+    return {
+        "ok": True,
+        "copied": copied,
+        "removed": removed,
+        "logs": logs,
+    }
 
 
-def restart_service_in_ct(ctid, service_name):
-    cmd = [
-        "pct",
-        "exec",
-        str(ctid),
-        "--",
-        "bash",
-        "-c",
-        f"systemctl restart {service_name} 2>/dev/null || service {service_name} restart",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "service restart error")
-    return f"Service {service_name} restarted on CT {ctid}"
+def clear_ramdisk(cfg):
+    rd_models = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
+    removed = []
+    if rd_models.exists():
+        for entry in rd_models.iterdir():
+            mid = entry.name[len("models--"):].replace("--", "/") if entry.name.startswith("models--") else entry.name
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink()
+            else:
+                shutil.rmtree(entry)
+            removed.append(mid)
+    return {"ok": True, "removed": removed, "logs": [f"Svuotata cache RAMDisk ({len(removed)} elementi rimossi)"]}
 
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="it">
 <head>
   <meta charset="utf-8" />
-  <title>RAMDisk Manager & Orchestrator</title>
+  <title>RAMDisk Orchestrator &amp; Unsloth Manager</title>
   <style>
-    body { font-family: monospace; background: #0055aa; color: #ffffff; margin: 0; padding: 20px; }
-    .box { background: #003a75; border: 2px solid #ffffff; padding: 16px; max-width: 900px; margin: 0 auto; }
-    h1 { margin-top: 0; color: #ffaa00; font-size: 20px; }
-    button { background: #ff8800; color: #000000; border: 2px solid #ffffff; padding: 8px 14px; font-weight: bold; cursor: pointer; margin-right: 8px; }
-    pre { background: #000000; color: #00ff88; padding: 12px; border: 1px solid #ffffff; overflow-x: auto; white-space: pre-wrap; }
-    .row { margin: 10px 0; }
-    input { padding: 6px; width: 320px; font-family: monospace; }
+    body { font-family: monospace; background: #0a0f18; color: #e2e8f0; margin: 0; padding: 20px; }
+    .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; background: #111827; border: 1px solid #334155; padding: 14px 18px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 18px; color: #38bdf8; }
+    .stats { font-size: 13px; color: #94a3b8; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    button { background: #0284c7; color: #ffffff; border: 1px solid #38bdf8; padding: 7px 12px; font-family: monospace; font-weight: bold; cursor: pointer; }
+    button:hover { background: #0369a1; }
+    button.danger { background: #991b1b; border-color: #f87171; }
+    .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 18px; }
+    .card { background: #111827; border: 1px solid #334155; padding: 14px 18px; margin-bottom: 16px; }
+    .card h3 { margin-top: 0; font-size: 14px; color: #f8fafc; border-bottom: 1px solid #1e293b; padding-bottom: 8px; }
+    .model-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    label { font-size: 12px; color: #cbd5e1; display: flex; flex-direction: column; gap: 4px; }
+    input, select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; padding: 6px 8px; font-family: monospace; font-size: 12px; }
+    pre { background: #05080f; color: #4ade80; border: 1px solid #1e293b; padding: 12px; max-height: 220px; overflow-y: auto; font-size: 12px; margin: 0; }
   </style>
 </head>
 <body>
-  <div class="box">
-    <h1>RAMDISK MANAGER & UNSLOTH ORCHESTRATOR</h1>
-    <div class="row">
-      <label>Token: <input id="tokenInput" type="password" placeholder="Inserisci token" /></label>
-      <button onclick="saveTokenAndRefresh()">Salva & Aggiorna</button>
+  <div class="topbar">
+    <div>
+      <h1>RAMDISK ORCHESTRATOR</h1>
+      <div class="stats" id="ramdiskStats">Caricamento stato RAMDisk...</div>
     </div>
-    <div class="row">
-      <button onclick="callAction('status')">Stato RAMDisk</button>
-      <button onclick="callAction('enable_ramdisk')">Attiva RAMDisk su /opt/unsloth.env & Riavvia</button>
+    <div class="controls">
+      <label style="flex-direction:row;align-items:center;gap:6px;">
+        <input type="checkbox" id="cleanUnselected" checked /> Pulisci non selezionati
+      </label>
+      <button id="startBtn">Avvia / Applica RAMDisk</button>
+      <button id="clearBtn" class="danger">Svuota RAMDisk</button>
+      <button id="refreshBtn">Aggiorna</button>
     </div>
-    <pre id="output">In attesa di comando...</pre>
   </div>
+
+  <div class="cols">
+    <div class="card"><h3>1. Coding</h3><div id="col-coding"></div></div>
+    <div class="card"><h3>2. System Architect &amp; Ragionamento</h3><div id="col-arch"></div></div>
+    <div class="card"><h3>3. Embedding &amp; Fast Triage</h3><div id="col-embed"></div></div>
+  </div>
+
+  <div class="card">
+    <h3>Autenticazione &amp; Connessioni</h3>
+    <div class="row" style="justify-content:flex-start;gap:16px;">
+      <label>Token WebUI <input id="cfgWebToken" type="password" style="width:180px;"></label>
+      <label>Trasporto <select id="cfgTransport"><option value="pct">pct</option><option value="ssh">ssh</option></select></label>
+      <label>CTID <input id="cfgCtid" style="width:80px;"></label>
+      <label>Endpoint API <input id="cfgEndpoint" style="width:240px;"></label>
+      <label>File nel CT <input id="cfgPathInCt" style="width:210px;"></label>
+      <label>Servizio <input id="cfgService" style="width:160px;"></label>
+      <label>Cache Host <input id="cfgCacheHost" style="width:320px;"></label>
+      <button id="saveCfgBtn">Salva Connessione</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Log Operazioni</h3>
+    <pre id="logBox">Pronto.</pre>
+  </div>
+
   <script>
-    function extractToken() {
+    let currentModels = [];
+
+    function getToken() {
       const q = new URLSearchParams(window.location.search).get("token");
-      if (q) return q;
-      const h = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token");
-      if (h) return h;
-      return localStorage.getItem("ramdisk_webui_token") || "";
+      if (q) {
+        localStorage.setItem("ramdisk_orch_token", q);
+        return q;
+      }
+      const inp = document.getElementById("cfgWebToken");
+      if (inp && inp.value.trim()) {
+        localStorage.setItem("ramdisk_orch_token", inp.value.trim());
+        return inp.value.trim();
+      }
+      return localStorage.getItem("ramdisk_orch_token") || "";
     }
-    const tokenInput = document.getElementById("tokenInput");
-    const initialToken = extractToken();
-    if (initialToken) {
-      localStorage.setItem("ramdisk_webui_token", initialToken);
-      tokenInput.value = initialToken;
+
+    function appendLog(lines) {
+      const box = document.getElementById("logBox");
+      const arr = Array.isArray(lines) ? lines : [String(lines)];
+      box.textContent += "\\n" + arr.join("\\n");
+      box.scrollTop = box.scrollHeight;
     }
-    function saveTokenAndRefresh() {
-      localStorage.setItem("ramdisk_webui_token", tokenInput.value.trim());
-      callAction("status");
-    }
-    async function callAction(action) {
-      const tok = tokenInput.value.trim() || localStorage.getItem("ramdisk_webui_token") || "";
-      const out = document.getElementById("output");
-      try {
-        const res = await fetch("/api/" + action, {
-          method: action === "status" ? "GET" : "POST",
-          headers: { "X-Auth-Token": tok, "Content-Type": "application/json" },
-          body: action === "status" ? undefined : JSON.stringify({ hf_hub_cache: "/mnt/ramdisk/models" })
-        });
-        const data = await res.json();
-        out.textContent = JSON.stringify(data, null, 2) + "\\n";
-      } catch (err) {
-        out.textContent = "Errore: " + err.message + "\\n";
+
+    function renderModels(models) {
+      currentModels = models || [];
+      const coding = document.getElementById("col-coding");
+      const arch = document.getElementById("col-arch");
+      const embed = document.getElementById("col-embed");
+      coding.innerHTML = "";
+      arch.innerHTML = "";
+      embed.innerHTML = "";
+
+      if (!currentModels.length) {
+        coding.innerHTML = "<div class='model-item'>Nessun modello rilevato</div>";
+        arch.innerHTML = "<div class='model-item'>Nessun modello rilevato</div>";
+        embed.innerHTML = "<div class='model-item'>Nessun modello rilevato</div>";
+        return;
+      }
+
+      for (const m of currentModels) {
+        const checked = m.source === "ramdisk" ? "checked" : "";
+        const item = document.createElement("div");
+        item.className = "model-item";
+        item.innerHTML = `
+          <label style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
+            <input type="checkbox" class="model-cb" value="${m.id}" ${checked} />
+            <span>${m.id}</span>
+          </label>
+          <span style="color:#94a3b8;">${m.size_gb || 0} GB</span>
+        `;
+        if (m.role === "Coding") coding.appendChild(item);
+        else if (m.role === "Embedding & Fast Triage") embed.appendChild(item);
+        else arch.appendChild(item);
       }
     }
-    if (initialToken) { callAction("status"); }
+
+    async function loadState() {
+      const tok = getToken();
+      const headers = tok ? { "X-Auth-Token": tok } : {};
+      const res = await fetch("/api/state", { headers });
+      if (!res.ok) {
+        appendLog("Errore /api/state: HTTP " + res.status + " (verifica token)");
+        return;
+      }
+      const data = await res.json();
+      const rd = data.ramdisk || {};
+      document.getElementById("ramdiskStats").textContent =
+        `RAMDisk Cache: ${rd.used_gb || 0} GB / ${rd.max_gb || 40} GB (Libero FS: ${rd.free_fs_gb || 0} GB)`;
+
+      const u = (data.config && data.config.unsloth) || {};
+      document.getElementById("cfgTransport").value = u.transport || "pct";
+      document.getElementById("cfgCtid").value = u.ctid || "107";
+      document.getElementById("cfgEndpoint").value = u.endpoint_url || "";
+      document.getElementById("cfgPathInCt").value = u.config_path_in_ct || "/opt/unsloth.env";
+      document.getElementById("cfgService").value = u.service_name || "unsloth";
+      document.getElementById("cfgCacheHost").value = u.hf_cache_host_path || "";
+      renderModels(data.models || []);
+    }
+
+    document.getElementById("startBtn").addEventListener("click", async () => {
+      const tok = getToken();
+      const selected = Array.from(document.querySelectorAll(".model-cb:checked")).map(el => el.value);
+      const clean = document.getElementById("cleanUnselected").checked;
+      const res = await fetch("/api/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(tok ? { "X-Auth-Token": tok } : {}) },
+        body: JSON.stringify({ models: selected, clean_unselected: clean })
+      });
+      const data = await res.json();
+      appendLog(data.logs || JSON.stringify(data));
+      await loadState();
+    });
+
+    document.getElementById("clearBtn").addEventListener("click", async () => {
+      const tok = getToken();
+      const res = await fetch("/api/clear-ramdisk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(tok ? { "X-Auth-Token": tok } : {}) },
+        body: "{}"
+      });
+      const data = await res.json();
+      appendLog(data.logs || JSON.stringify(data));
+      await loadState();
+    });
+
+    document.getElementById("saveCfgBtn").addEventListener("click", async () => {
+      const tok = getToken();
+      const payload = {
+        unsloth: {
+          transport: document.getElementById("cfgTransport").value,
+          ctid: document.getElementById("cfgCtid").value.trim(),
+          endpoint_url: document.getElementById("cfgEndpoint").value.trim(),
+          config_path_in_ct: document.getElementById("cfgPathInCt").value.trim(),
+          service_name: document.getElementById("cfgService").value.trim(),
+          hf_cache_host_path: document.getElementById("cfgCacheHost").value.trim()
+        }
+      };
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(tok ? { "X-Auth-Token": tok } : {}) },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      appendLog(data.logs || ["Configurazione connessione salvata."]);
+      await loadState();
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", loadState);
+
+    const savedTok = getToken();
+    if (savedTok) {
+      document.getElementById("cfgWebToken").value = savedTok;
+    }
+    loadState();
   </script>
 </body>
 </html>
 """
 
 
-class Handler(BaseHTTPRequestHandler):
-    def _authorized(self):
-        cfg = load_cfg()
-        expected = str(cfg.get("web_token", ""))
-        hdr = self.headers.get("X-Auth-Token", "")
-        q = parse_qs(urlparse(self.path).query).get("token", [""])[0]
-        return bool(expected) and (hdr == expected or q == expected)
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
 
-    def _json_resp(self, code, payload):
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def _check_auth(self):
+        cfg = load_config()
+        expected = cfg.get("web_token", "")
+        if not expected:
+            return True
+        got = self.headers.get("X-Auth-Token", "")
+        q = urlparse(self.path).query
+        q_tok = ""
+        for part in q.split("&"):
+            if part.startswith("token="):
+                q_tok = part.split("=", 1)[1]
+                break
+        return got == expected or q_tok == expected
+
+    def _send_json(self, code, payload):
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -409,8 +759,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path in ("/", "/index.html"):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
             body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -418,61 +768,63 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-
-        if parsed.path == "/api/status":
-            if not self._authorized():
-                self._json_resp(401, {"error": "Unauthorized"})
-                return
-            cfg = load_cfg()
-            self._json_resp(200, {
+        if not self._check_auth():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+        if path == "/api/state":
+            cfg = load_config()
+            safe_cfg = json.loads(json.dumps(cfg))
+            safe_cfg["web_token"] = "***" if safe_cfg.get("web_token") else ""
+            self._send_json(200, {
+                "config": safe_cfg,
                 "ramdisk": get_ramdisk_stats(cfg),
-                "target_ctid": cfg.get("target_ctid"),
-                "endpoint_url": cfg.get("endpoint_url"),
-                "config_path_in_ct": cfg.get("config_path_in_ct"),
-                "service_name": cfg.get("service_name"),
+                "models": discover_models(cfg),
             })
             return
-
-        self._json_resp(404, {"error": "Not found"})
+        self._send_json(404, {"error": "Not found"})
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        if not self._authorized():
-            self._json_resp(401, {"error": "Unauthorized"})
+        if not self._check_auth():
+            self._send_json(401, {"error": "Unauthorized"})
             return
-
+        path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(length) if length > 0 else b"{}"
-        try:
-            payload = json.loads(raw.decode("utf-8") or "{}")
-        except Exception:
-            payload = {}
+        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        data = json.loads(raw or "{}")
+        cfg = load_config()
 
-        if parsed.path == "/api/enable_ramdisk":
-            cfg = load_cfg()
-            ctid = cfg.get("target_ctid", 107)
-            env_path = cfg.get("config_path_in_ct", "/opt/unsloth.env")
-            svc_name = cfg.get("service_name", "unsloth-studio")
-            cache_dir = payload.get("hf_hub_cache", cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
-            try:
-                upd = update_env_file_in_ct(ctid, env_path, {"HF_HUB_CACHE": cache_dir, "RAMDISK_ACTIVE": "1"})
-                rst = restart_service_in_ct(ctid, svc_name)
-                self._json_resp(200, {"ok": True, "env_update": upd, "service_restart": rst})
-            except Exception as exc:
-                self._json_resp(500, {"ok": False, "error": str(exc)})
+        if path == "/api/start":
+            res = apply_ramdisk_start(
+                cfg,
+                data.get("models", []),
+                clean_unselected=bool(data.get("clean_unselected", True)),
+            )
+            self._send_json(200, res)
             return
 
-        self._json_resp(404, {"error": "Not found"})
+        if path == "/api/clear-ramdisk":
+            self._send_json(200, clear_ramdisk(cfg))
+            return
 
-    def log_message(self, fmt, *args):
-        return
+        if path == "/api/config":
+            u_in = data.get("unsloth", {})
+            u_cfg = cfg.setdefault("unsloth", {})
+            for k in ["transport", "ctid", "endpoint_url", "config_path_in_ct", "service_name", "hf_cache_host_path", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
+                if k in u_in:
+                    u_cfg[k] = u_in[k]
+            save_config(cfg)
+            self._send_json(200, {"ok": True, "logs": ["Configurazione connessione salvata."]})
+            return
+
+        self._send_json(404, {"error": "Not found"})
 
 
 def main():
-    cfg = load_cfg()
-    port = int(cfg.get("web_port", 8192))
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"RAMDisk Orchestrator listening on 0.0.0.0:{port}", flush=True)
+    cfg = load_config()
+    host = cfg.get("listen_host", "0.0.0.0")
+    port = int(cfg.get("listen_port", 8192))
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"RAMDisk Orchestrator listening on {host}:{port}", flush=True)
     server.serve_forever()
 
 
@@ -694,7 +1046,7 @@ run_ramdisk_lxc_setup_and_report() {
   local web_port="${DEFAULT_WEB_PORT}"
   local web_token=""
   if [[ -f "$ORCH_CFG" ]] && command -v python3 >/dev/null 2>&1; then
-    web_port="$(python3 -c "import json; d=json.load(open('${ORCH_CFG}')); print(d.get('web_port', '${web_port}'))" 2>/dev/null || echo "$web_port")"
+    web_port="$(python3 -c "import json; d=json.load(open('${ORCH_CFG}')); print(d.get('listen_port', d.get('web_port', '${web_port}')))" 2>/dev/null || echo "$web_port")"
     web_token="$(python3 -c "import json; d=json.load(open('${ORCH_CFG}')); print(d.get('web_token', ''))" 2>/dev/null || true)"
   fi
   [[ -z "$web_token" ]] && web_token="RAMDISK-LOCAL-TOKEN"
@@ -870,8 +1222,8 @@ run_ramdisk_lxc_setup_and_report() {
   echo -e "${C_REP_MAIN}====================================================================================================${C_NC}"
 
   local manager_base_url="http://${host_ip}:${web_port}"
-  local manager_api_url="http://${host_ip}:${web_port}/api/status"
-  local manager_auth_url="http://${host_ip}:${web_port}/?token=${web_token}#token=${web_token}"
+  local manager_api_url="http://${host_ip}:${web_port}/api/state"
+  local manager_auth_url="http://${host_ip}:${web_port}/?token=${web_token}"
 
   echo -e "\n${C_TUI}====================================================================================================${C_NC}"
   echo -e "${C_TUI}                      RAMDISK MANAGER — INDIRIZZI API / WEBUI E TOKEN                              ${C_NC}"
