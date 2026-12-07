@@ -4,9 +4,103 @@ set -euo pipefail
 APP_DIR="/opt/ramdisk-orchestrator"
 BACKUP_DIR="/var/backups/unsloth-configs"
 CONFIG_FILE="${APP_DIR}/config.json"
+ORCH_UNIT="/etc/systemd/system/ramdisk-orchestrator.service"
+REST_UNIT="/etc/systemd/system/unsloth-config-restore.service"
 DEFAULT_PORT="${ORCHESTRATOR_PORT:-8192}"
 
+step_msg() {
+  echo ""
+  echo "=================================================================="
+  echo "[STEP] $1"
+  echo "=================================================================="
+  sleep 1
+}
+
+restore_orig_from_backup() {
+  local orig_file="${BACKUP_DIR}/unsloth_config.orig"
+  if [[ ! -f "${orig_file}" ]]; then
+    echo "[INFO] Nessuno snapshot originale (${orig_file}) trovato: salto il ripristino del file nel container."
+    return 0
+  fi
+
+  local transport="pct"
+  local ctid="107"
+  local cfg_path="/opt/unsloth.env"
+  local ssh_user="root"
+  local ssh_host=""
+  local ssh_port="22"
+  local ssh_password=""
+
+  if [[ -f "${CONFIG_FILE}" ]]; then
+    eval "$(python3 -c '
+import json, shlex
+d = json.load(open("'"${CONFIG_FILE}"'"))
+u = d.get("unsloth", {})
+vals = {
+  "transport": str(u.get("transport", "pct")),
+  "ctid": str(u.get("ctid", "107")),
+  "cfg_path": str(u.get("config_path_in_ct", "/opt/unsloth.env")),
+  "ssh_user": str(u.get("ssh_user", "root")),
+  "ssh_host": str(u.get("ssh_host", "")),
+  "ssh_port": str(u.get("ssh_port", 22)),
+  "ssh_password": str(u.get("ssh_password", "")),
+}
+for k, v in vals.items():
+    print(f"{k}={shlex.quote(v)}")
+')"
+  fi
+
+  echo "[RESTORE] Ripristino configurazione originale (${orig_file}) verso ${cfg_path}..."
+  if [[ "${transport}" == "ssh" && -n "${ssh_host}" ]]; then
+    if [[ -n "${ssh_password}" ]] && command -v sshpass >/dev/null 2>&1; then
+      sshpass -p "${ssh_password}" scp -P "${ssh_port}" -o StrictHostKeyChecking=accept-new "${orig_file}" "${ssh_user}@${ssh_host}:${cfg_path}" || true
+    else
+      scp -P "${ssh_port}" -o StrictHostKeyChecking=accept-new "${orig_file}" "${ssh_user}@${ssh_host}:${cfg_path}" || true
+    fi
+  elif command -v pct >/dev/null 2>&1; then
+    if pct status "${ctid}" 2>/dev/null | grep -qi "running"; then
+      pct push "${ctid}" "${orig_file}" "${cfg_path}" || true
+    elif pct mount "${ctid}" >/dev/null 2>&1; then
+      local dest="/var/lib/lxc/${ctid}/rootfs/${cfg_path#/}"
+      mkdir -p "$(dirname "${dest}")"
+      cp -f "${orig_file}" "${dest}" || true
+      pct unmount "${ctid}" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+run_remove() {
+  step_msg "1/4 - Arresto e disabilitazione dei servizi systemd dell'orchestratore"
+  systemctl stop ramdisk-orchestrator.service 2>/dev/null || true
+  systemctl disable ramdisk-orchestrator.service 2>/dev/null || true
+  systemctl stop unsloth-config-restore.service 2>/dev/null || true
+  systemctl disable unsloth-config-restore.service 2>/dev/null || true
+  echo "[OK] Servizi ramdisk-orchestrator.service e unsloth-config-restore.service fermati e disabilitati."
+
+  step_msg "2/4 - Rimozione delle unit file systemd e ricaricamento del daemon"
+  rm -f "${ORCH_UNIT}" "${REST_UNIT}"
+  systemctl daemon-reload
+  systemctl reset-failed 2>/dev/null || true
+  echo "[OK] File di servizio eliminati e daemon systemd ricaricato."
+
+  step_msg "3/4 - Ripristino della configurazione originale e rimozione directory applicativa"
+  restore_orig_from_backup
+  rm -rf "${APP_DIR}"
+  echo "[OK] Directory applicativa ${APP_DIR} rimossa."
+
+  step_msg "4/4 - Rimozione dei backup di configurazione in ${BACKUP_DIR}"
+  rm -rf "${BACKUP_DIR}"
+  echo "[OK] Directory di backup ${BACKUP_DIR} rimossa. Disinstallazione completata."
+}
+
+if [[ "${1:-}" == "--remove" ]]; then
+  run_remove
+  exit 0
+fi
+
+step_msg "1/6 - Preparazione directory di lavoro, backup e RAMDisk"
 mkdir -p "${APP_DIR}" "${BACKUP_DIR}" /mnt/ramdisk/models
+echo "[OK] Verificate directory: ${APP_DIR}, ${BACKUP_DIR}, /mnt/ramdisk/models"
 
 pick_port() {
   local p="$1"
@@ -23,6 +117,7 @@ pick_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("0.0.0.0", 0)); print(s.getsockname()[1]); s.close()'
 }
 
+step_msg "2/6 - Inizializzazione o verifica della configurazione in ${CONFIG_FILE}"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
   CHOSEN_PORT="$(pick_port "${DEFAULT_PORT}")"
   WEB_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
@@ -50,16 +145,17 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
 }
 EOF
   chmod 600 "${CONFIG_FILE}"
-  echo "[INIT] Creato ${CONFIG_FILE} sulla porta ${CHOSEN_PORT}"
+  echo "[INIT] Creato nuovo file ${CONFIG_FILE} (porta ${CHOSEN_PORT})."
   echo "[INIT] Token Web UI: ${WEB_TOKEN}"
 else
-  echo "[KEEP] ${CONFIG_FILE} esistente preservato"
+  chmod 600 "${CONFIG_FILE}"
+  echo "[KEEP] File ${CONFIG_FILE} già presente: mantengo impostazioni e token esistenti."
 fi
 
+step_msg "3/6 - Scrittura dello script di ripristino al boot (${APP_DIR}/restore_orig.py)"
 cat <<'EOF' > "${APP_DIR}/restore_orig.py"
 #!/usr/bin/env python3
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -130,7 +226,9 @@ if __name__ == "__main__":
     main()
 EOF
 chmod +x "${APP_DIR}/restore_orig.py"
+echo "[OK] Aggiornato e reso eseguibile ${APP_DIR}/restore_orig.py."
 
+step_msg "4/6 - Scrittura del server web e orchestratore (${APP_DIR}/app.py)"
 cat <<'EOF' > "${APP_DIR}/app.py"
 #!/usr/bin/env python3
 import glob
@@ -740,7 +838,9 @@ if __name__ == "__main__":
     main()
 EOF
 chmod +x "${APP_DIR}/app.py"
+echo "[OK] Aggiornato e reso eseguibile ${APP_DIR}/app.py."
 
+step_msg "5/6 - Aggiornamento delle unit systemd (ramdisk-orchestrator e unsloth-config-restore)"
 TMP_ORCH_UNIT="$(mktemp)"
 TMP_REST_UNIT="$(mktemp)"
 
@@ -776,28 +876,41 @@ WantedBy=multi-user.target
 EOF
 
 UNIT_CHANGED=0
-if ! cmp -s "${TMP_ORCH_UNIT}" /etc/systemd/system/ramdisk-orchestrator.service; then
-  mv "${TMP_ORCH_UNIT}" /etc/systemd/system/ramdisk-orchestrator.service
+if ! cmp -s "${TMP_ORCH_UNIT}" "${ORCH_UNIT}"; then
+  mv "${TMP_ORCH_UNIT}" "${ORCH_UNIT}"
   UNIT_CHANGED=1
+  echo "[UPD] Aggiornato ${ORCH_UNIT}."
 else
   rm -f "${TMP_ORCH_UNIT}"
-  echo "[KEEP] ramdisk-orchestrator.service invariato"
+  echo "[KEEP] ${ORCH_UNIT} invariato."
 fi
 
-if ! cmp -s "${TMP_REST_UNIT}" /etc/systemd/system/unsloth-config-restore.service; then
-  mv "${TMP_REST_UNIT}" /etc/systemd/system/unsloth-config-restore.service
+if ! cmp -s "${TMP_REST_UNIT}" "${REST_UNIT}"; then
+  mv "${TMP_REST_UNIT}" "${REST_UNIT}"
   UNIT_CHANGED=1
+  echo "[UPD] Aggiornato ${REST_UNIT}."
 else
   rm -f "${TMP_REST_UNIT}"
-  echo "[KEEP] unsloth-config-restore.service invariato"
+  echo "[KEEP] ${REST_UNIT} invariato."
 fi
 
+step_msg "6/6 - Ricaricamento systemd e avvio del servizio orchestratore"
 if [[ "${UNIT_CHANGED}" -eq 1 ]]; then
   systemctl daemon-reload
   systemctl enable ramdisk-orchestrator.service unsloth-config-restore.service
-  systemctl restart ramdisk-orchestrator.service
-  echo "[OK] Unità systemd aggiornate e servizio riavviato."
-else
-  systemctl restart ramdisk-orchestrator.service
-  echo "[OK] Applicativo aggiornato e servizio riavviato."
+  echo "[OK] Daemon ricaricato e servizi abilitati al boot."
 fi
+systemctl restart ramdisk-orchestrator.service
+echo "[OK] Servizio ramdisk-orchestrator.service attivo e in esecuzione."
+
+echo ""
+echo "=================================================================="
+echo "INSTALLAZIONE COMPLETATA"
+echo "=================================================================="
+echo "Opzione di disinstallazione (--remove):"
+echo "  Per fermare ed eliminare tutti i servizi installati (ramdisk-orchestrator.service"
+echo "  e unsloth-config-restore.service), ripristinare la configurazione originale"
+echo "  (se presente lo snapshot unsloth_config.orig) e rimuovere ${APP_DIR}"
+echo "  e ${BACKUP_DIR}, esegui:"
+echo "    $0 --remove"
+echo "=================================================================="
