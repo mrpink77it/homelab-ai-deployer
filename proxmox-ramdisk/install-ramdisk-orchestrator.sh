@@ -3,7 +3,7 @@ set -u
 
 # ==============================================================================
 # Proxmox RAMDisk Orchestrator Installer + LXC RAMDisk/SSH Sync & Remove
-# Percorso target: proxmox-ramdisk/install-ramdisk-orchestrator.sh
+# Percorso target: proxmox-ramdisk/install-ramdisk-orchestrator_2.sh
 # ==============================================================================
 
 LXC_CONF_DIR="/etc/pve/lxc/"
@@ -25,15 +25,22 @@ DEFAULT_RAMDISK_MAX_GB="${RAMDISK_MAX_GB:-40}"
 DEFAULT_GPU_VRAM_MAX_GB="${GPU_VRAM_MAX_GB:-16}"
 
 # ------------------------------------------------------------------------------
-# Palette colori richiesta
+# Palette colori richiesta:
+# - Assente: rosso
+# - Riavvio: arancione
+# - Ciclo passato: verde
+# - TUI: bianco
+# - Debug: grigio
+# - Step installazione: bianco e grigio
+# - Report: neutro, evidenzia SOLO nome CT e IP, resto bianco e grigio
 # ------------------------------------------------------------------------------
 C_ABSENT='\033[1;31m'       # Assente -> Rosso
 C_RESTART='\033[38;5;208m'   # Riavvio -> Arancione
 C_PASSED='\033[1;32m'       # Ciclo passato -> Verde
 C_TUI='\033[1;37m'          # TUI -> Bianco
 C_DEBUG='\033[0;90m'        # Debug -> Grigio
-C_STEP_MAIN='\033[1;37m'    # Step installazione -> Bianco
-C_STEP_SUB='\033[0;90m'     # Step installazione -> Grigio
+C_STEP_MAIN='\033[1;37m'    # Step -> Bianco
+C_STEP_SUB='\033[0;90m'     # Step -> Grigio
 C_REP_MAIN='\033[1;37m'     # Report neutro -> Bianco
 C_REP_SUB='\033[0;90m'      # Report neutro -> Grigio
 C_REP_HL='\033[1;36m'       # Report -> Evidenziazione SOLO nome CT e IP
@@ -571,37 +578,52 @@ open_service_in_firefox() {
   local url="$1"
   local ff_bin=""
 
-  if command -v firefox-esr >/dev/null 2>&1; then
-    ff_bin="firefox-esr"
-  elif command -v firefox >/dev/null 2>&1; then
-    ff_bin="firefox"
+  if [[ -x "/usr/bin/firefox-esr" ]]; then
+    ff_bin="/usr/bin/firefox-esr"
+  elif command -v firefox-esr >/dev/null 2>&1; then
+    ff_bin="$(command -v firefox-esr)"
+  elif [[ -x "/usr/bin/firefox" ]]; then
+    ff_bin="/usr/bin/firefox"
   else
-    log_absent "firefox-esr non trovato sull'host: apri manualmente $url"
+    log_absent "firefox-esr non trovato in /usr/bin: apri manualmente $url"
     return 0
   fi
 
   local target_user="alex"
-  local target_uid=""
+  local target_uid
   target_uid="$(id -u "$target_user" 2>/dev/null || true)"
+  if [[ -z "$target_uid" ]]; then
+    log_absent "Utente ${target_user} non presente sul sistema"
+    return 1
+  fi
 
-  if [[ -z "$target_uid" ]] && command -v loginctl >/dev/null 2>&1; then
-    while read -r _sid uid user _rest; do
-      if [[ -n "$user" && "$user" != "root" ]]; then
-        target_user="$user"
-        target_uid="$uid"
-        break
+  local runtime_dir="/run/user/${target_uid}"
+  local target_disp="${DISPLAY:-}"
+  local target_wayland="${WAYLAND_DISPLAY:-}"
+  local dbus_addr="${DBUS_SESSION_BUS_ADDRESS:-}"
+  local xauth_file="${XAUTHORITY:-}"
+
+  if command -v loginctl >/dev/null 2>&1; then
+    while read -r sid uid user seat _rest; do
+      if [[ "$user" == "$target_user" || "$uid" == "$target_uid" ]]; then
+        local s_type s_disp
+        s_type="$(loginctl show-session "$sid" -p Type --value 2>/dev/null || true)"
+        s_disp="$(loginctl show-session "$sid" -p Display --value 2>/dev/null || true)"
+        if [[ -z "$target_disp" && -n "$s_disp" ]]; then
+          target_disp="$s_disp"
+        fi
+        if [[ -z "$target_wayland" && "$s_type" == "wayland" ]]; then
+          local wl_sock
+          wl_sock="$(find "$runtime_dir" -maxdepth 1 -name "wayland-*" 2>/dev/null | head -n1 || true)"
+          [[ -n "$wl_sock" ]] && target_wayland="$(basename "$wl_sock")"
+        fi
       fi
     done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
   fi
 
-  local target_disp="${DISPLAY:-}"
-  local target_wayland="${WAYLAND_DISPLAY:-}"
-
-  if [[ -z "$target_disp" && -z "$target_wayland" ]]; then
-    while IFS= read -r line; do
-      local sock_name disp_num
-      sock_name="$(basename "$line")"
-      disp_num="${sock_name#X}"
+  if [[ -z "$target_disp" ]]; then
+    while IFS= read -r sock; do
+      local disp_num="${sock##*/X}"
       if [[ "$disp_num" =~ ^[0-9]+$ ]]; then
         target_disp=":${disp_num}"
         break
@@ -609,60 +631,60 @@ open_service_in_firefox() {
     done < <(find /tmp/.X11-unix -maxdepth 1 -type s -name "X*" 2>/dev/null | sort)
   fi
 
-  dbg "Browser bin=${ff_bin} user=${target_user} uid=${target_uid:-none} display=${target_disp:-none} wayland=${target_wayland:-none}"
+  if [[ -z "$xauth_file" ]]; then
+    xauth_file="$(find "$runtime_dir" -maxdepth 1 -name "xauth_*" -type f 2>/dev/null | head -n1 || true)"
+    if [[ -z "$xauth_file" && -f "/home/${target_user}/.Xauthority" ]]; then
+      xauth_file="/home/${target_user}/.Xauthority"
+    fi
+  fi
 
-  local ff_profile="/tmp/ramdisk-manager-ff-profile"
+  if [[ -z "$dbus_addr" && -S "${runtime_dir}/bus" ]]; then
+    dbus_addr="unix:path=${runtime_dir}/bus"
+  fi
+
+  dbg "Bin=${ff_bin} user=${target_user}(${target_uid}) DISPLAY=${target_disp:-none} WAYLAND=${target_wayland:-none} XAUTH=${xauth_file:-none} DBUS=${dbus_addr:-none}"
+
+  if [[ ! -d "$runtime_dir" || ( -z "$target_disp" && -z "$target_wayland" ) ]]; then
+    log_absent "Sessione KDE per ${target_user} non attiva o priva di DISPLAY/WAYLAND"
+    return 1
+  fi
+
+  local ff_profile="/tmp/ramdisk-manager-ffesr-profile-${target_user}"
   mkdir -p "$ff_profile/chrome"
-
   cat > "$ff_profile/chrome/userChrome.css" <<'EOF'
 #TabsToolbar { visibility: collapse !important; }
 #PersonalToolbar { visibility: collapse !important; }
 EOF
-
   cat > "$ff_profile/user.js" <<'EOF'
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.shell.checkDefaultBrowser", false);
 EOF
+  chown -R "${target_user}:${target_user}" "$ff_profile" 2>/dev/null || true
 
-  if [[ -n "$target_uid" ]]; then
-    chown -R "${target_user}:${target_user}" "$ff_profile" 2>/dev/null || true
-    local runtime_dir="/run/user/${target_uid}"
-    local ff_log="/tmp/firefox-esr-${target_user}.log"
+  local ff_log="/tmp/firefox-esr-${target_user}.log"
+  log_restart "Riavvio/avvio di ${ff_bin} per ${target_user} su KDE Plasma..."
 
-    if [[ -n "$target_disp" || -n "$target_wayland" ]]; then
-      log_restart "Avvio di ${ff_bin} per l'utente ${target_user}..."
-      su - "$target_user" -c "
-        export XDG_RUNTIME_DIR='${runtime_dir}'
-        [ -n '${target_disp}' ] && export DISPLAY='${target_disp}'
-        [ -n '${target_wayland}' ] && export WAYLAND_DISPLAY='${target_wayland}'
-        nohup '${ff_bin}' --profile '${ff_profile}' --new-window '${url}' >'${ff_log}' 2>&1 &
-      "
-      sleep 2
-      if pgrep -u "$target_user" -f "${ff_bin}" >/dev/null 2>&1; then
-        log_passed "${ff_bin} avviato e attivo per l'utente ${target_user}."
-        return 0
-      else
-        log_absent "${ff_bin} non risulta in esecuzione per ${target_user} (vedi ${ff_log})."
-        return 1
-      fi
-    else
-      log_absent "Nessun DISPLAY/WAYLAND attivo per avviare ${ff_bin} per ${target_user}."
-      return 1
-    fi
-  fi
+  pkill -u "$target_user" -f "${ff_bin} --profile ${ff_profile}" >/dev/null 2>&1 || true
+  sleep 1
 
-  if [[ -n "$target_disp" ]]; then
-    log_restart "Avvio di ${ff_bin} su DISPLAY=${target_disp}..."
-    DISPLAY="$target_disp" nohup "$ff_bin" --profile "$ff_profile" --new-window "$url" >/tmp/firefox-esr-root.log 2>&1 &
-    sleep 2
-    if pgrep -f "${ff_bin}" >/dev/null 2>&1; then
-      log_passed "${ff_bin} avviato su DISPLAY=${target_disp}."
-    else
-      log_absent "${ff_bin} non avviato su DISPLAY=${target_disp}."
-    fi
+  su - "$target_user" -c "
+    export XDG_RUNTIME_DIR='${runtime_dir}'
+    [ -n '${target_disp}' ] && export DISPLAY='${target_disp}'
+    [ -n '${target_wayland}' ] && export WAYLAND_DISPLAY='${target_wayland}'
+    [ -n '${xauth_file}' ] && export XAUTHORITY='${xauth_file}'
+    [ -n '${dbus_addr}' ] && export DBUS_SESSION_BUS_ADDRESS='${dbus_addr}'
+    nohup '${ff_bin}' --profile '${ff_profile}' --new-window '${url}' >'${ff_log}' 2>&1 &
+  "
+  sleep 2
+
+  if pgrep -u "$target_user" -f "firefox-esr" >/dev/null 2>&1; then
+    log_passed "Ciclo firefox-esr completato e attivo per ${target_user}"
+    return 0
   else
-    log_absent "Nessun display grafico (X11/Wayland) rilevato per aprire ${ff_bin}."
+    log_absent "firefox-esr non avviato per ${target_user} (vedi ${ff_log})"
+    dbg "Contenuto ${ff_log}: $(cat "$ff_log" 2>/dev/null | tr '\n' ' ')"
+    return 1
   fi
 }
 
@@ -718,7 +740,6 @@ run_ramdisk_lxc_setup_and_report() {
     step_main "Ciclo #${ciclo} - Container LXC $ctid ($hostname) [$conf_file]"
     dbg "Elaborazione CTID=${ctid} HOSTNAME=${hostname}"
 
-    # 1. Controllo e allineamento mountpoint mp0: /mnt/ramdisk,mp=/mnt/ramdisk
     local mp_changed=0
     local current_mp0
     current_mp0="$(grep -E '^mp0:' "$conf_file" | head -n1 || true)"
@@ -766,7 +787,6 @@ run_ramdisk_lxc_setup_and_report() {
       continue
     fi
 
-    # 2. Password root uguale a quella del root Proxmox + PermitRootLogin yes + restart ssh
     local pass_ok=0 ssh_cfg_ok=0
     if pct exec "$ctid" -- bash -c "printf 'root:%s\n' '$host_root_hash' | chpasswd -e" >/dev/null 2>&1; then
       pass_ok=1
@@ -796,7 +816,6 @@ run_ramdisk_lxc_setup_and_report() {
     " >/dev/null 2>&1 && ssh_cfg_ok=1
     step_sub "Configurazione SSH e chiave root applicata su CT $ctid"
 
-    # 3. Verifica mountpoint /mnt/ramdisk dentro il container
     local ramdisk_ok=0
     if pct exec "$ctid" -- bash -c "grep -qE '[^[:space:]]+[[:space:]]+/mnt/ramdisk[[:space:]]' /proc/mounts" >/dev/null 2>&1; then
       ramdisk_ok=1
@@ -810,7 +829,6 @@ run_ramdisk_lxc_setup_and_report() {
     webui_token="$(get_webui_token "$ctid" "$hostname")"
     dbg "CT $ctid IP=${ip_addr} TOKEN=${webui_token}"
 
-    # 4. Test SSH reale verso l'IP del container
     local ssh_test_ok=0
     if [[ "$ip_addr" != "N/D" && "$ssh_cfg_ok" -eq 1 ]]; then
       if ssh -i "$ssh_key" \
@@ -851,7 +869,6 @@ run_ramdisk_lxc_setup_and_report() {
   done
   echo -e "${C_REP_MAIN}====================================================================================================${C_NC}"
 
-  # Ristampa finale indirizzo API / WebUI / RAMDisk Manager e token
   local manager_base_url="http://${host_ip}:${web_port}"
   local manager_api_url="http://${host_ip}:${web_port}/api/status"
   local manager_auth_url="http://${host_ip}:${web_port}/?token=${web_token}#token=${web_token}"
@@ -861,7 +878,7 @@ run_ramdisk_lxc_setup_and_report() {
   echo -e "${C_TUI}====================================================================================================${C_NC}"
   echo -e "${C_TUI}  RAMDisk Manager WebUI : ${manager_base_url}${C_NC}"
   echo -e "${C_TUI}  Endpoint API Stato    : ${manager_api_url}${C_NC}"
-  echo -e "${C_TUI}  Token di Accesso      : ${manager_auth_url##*=}${C_NC}"
+  echo -e "${C_TUI}  Token di Accesso      : ${web_token}${C_NC}"
   echo -e "${C_TUI}  URL con Token incluso : ${manager_auth_url}${C_NC}"
   echo -e "${C_TUI}====================================================================================================${C_NC}\n"
 
