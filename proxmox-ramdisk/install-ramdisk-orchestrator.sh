@@ -2,7 +2,7 @@
 set -u
 
 # ==============================================================================
-# Proxmox RAMDisk Orchestrator Installer + LXC RAMDisk/SSH Sync & Report
+# Proxmox Workstation Ram Disk Service
 # Percorso target: proxmox-ramdisk/install-ramdisk-orchestrator.sh
 # ==============================================================================
 
