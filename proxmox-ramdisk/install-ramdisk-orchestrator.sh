@@ -135,7 +135,7 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
     "endpoint_url": "http://192.168.1.217:8888/v1",
     "api_token": "",
     "config_path_in_ct": "/opt/unsloth.env",
-    "service_name": "unsloth-studio",
+    "service_name": "unsloth",
     "hf_cache_host_path": "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub",
     "ssh_user": "root",
     "ssh_host": "",
@@ -262,7 +262,7 @@ def load_config():
     u.setdefault("endpoint_url", "http://192.168.1.217:8888/v1")
     u.setdefault("api_token", "")
     u.setdefault("config_path_in_ct", "/opt/unsloth.env")
-    u.setdefault("service_name", "unsloth-studio")
+    u.setdefault("service_name", "unsloth")
     u.setdefault("hf_cache_host_path", "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub")
     u.setdefault("ssh_user", "root")
     u.setdefault("ssh_host", "")
@@ -386,7 +386,7 @@ def ct_push(cfg, local_path, remote_path):
 
 def ct_restart_service(cfg):
     u = cfg["unsloth"]
-    svc = u.get("service_name", "unsloth-studio").strip()
+    svc = u.get("service_name", "unsloth").strip()
     if not svc:
         return True, "Nessun servizio configurato per il riavvio."
     if u.get("transport") == "ssh" and u.get("ssh_host"):
@@ -682,7 +682,7 @@ function renderState(data) {
   document.getElementById("cfgCtid").value = u.ctid || "107";
   document.getElementById("cfgEndpoint").value = u.endpoint_url || "";
   document.getElementById("cfgPathInCt").value = u.config_path_in_ct || "/opt/unsloth.env";
-  document.getElementById("cfgService").value = u.service_name || "unsloth-studio";
+  document.getElementById("cfgService").value = u.service_name || "unsloth";
   document.getElementById("cfgCacheHost").value = u.hf_cache_host_path || "";
   updateSelStats();
 }
