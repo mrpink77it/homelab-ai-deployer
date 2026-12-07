@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 
-LXC_CONF_DIR="/etc/pve/lxc"
+LXC_CONF_DIR="/etc/pve/lxc/"
 EXPECTED_MP="mp0: /mnt/ramdisk,mp=/mnt/ramdisk"
 SSHD_CONFIG="/etc/ssh/sshd_config"
 SSH_CONNECT_TIMEOUT=5
