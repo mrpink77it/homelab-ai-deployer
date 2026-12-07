@@ -1,764 +1,253 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -u
 
-APP_DIR="/opt/ramdisk-orchestrator"
-BACKUP_DIR="/var/backups/unsloth-configs"
-CONFIG_FILE="${APP_DIR}/config.json"
-ORCH_UNIT="/etc/systemd/system/ramdisk-orchestrator.service"
-REST_UNIT="/etc/systemd/system/unsloth-config-restore.service"
-DEFAULT_PORT="${ORCHESTRATOR_PORT:-8192}"
+# ==============================================================================
+# Proxmox RAMDisk Orchestrator Installer + LXC RAMDisk/SSH Sync & Report
+# Percorso target: proxmox-ramdisk/install-ramdisk-orchestrator.sh
+# ==============================================================================
 
-step_msg() {
-  echo ""
-  echo "=================================================================="
-  echo "[STEP] $1"
-  echo "=================================================================="
-  sleep 1
-}
+LXC_CONF_DIR="/etc/pve/lxc/"
+EXPECTED_MP="mp0: /mnt/ramdisk,mp=/mnt/ramdisk"
+SSHD_CONFIG="/etc/ssh/sshd_config"
+SSH_CONNECT_TIMEOUT=5
 
-restore_orig_from_backup() {
-  local orig_file="${BACKUP_DIR}/unsloth_config.orig"
-  if [[ ! -f "${orig_file}" ]]; then
-    echo "[INFO] Nessuno snapshot originale (${orig_file}) trovato: salto il ripristino del file nel container."
-    return 0
-  fi
+ORCH_DIR="/opt/ramdisk-orchestrator"
+ORCH_CFG="${ORCH_DIR}/config.json"
+ORCH_APP="${ORCH_DIR}/app.py"
+ORCH_SERVICE="/etc/systemd/system/ramdisk-orchestrator.service"
 
-  local transport="pct"
-  local ctid="107"
-  local cfg_path="/opt/unsloth.env"
-  local ssh_user="root"
-  local ssh_host=""
-  local ssh_port="22"
-  local ssh_password=""
+DEFAULT_WEB_PORT="${WEB_PORT:-8192}"
+DEFAULT_CTID="${TARGET_CTID:-107}"
+DEFAULT_ENDPOINT="${ENDPOINT_URL:-http://192.168.1.217:8888/v1}"
+DEFAULT_CONFIG_PATH_IN_CT="${CONFIG_PATH_IN_CT:-/opt/unsloth.env}"
+DEFAULT_SERVICE_NAME="${SERVICE_NAME:-unsloth-studio}"
+DEFAULT_RAMDISK_MAX_GB="${RAMDISK_MAX_GB:-40}"
+DEFAULT_GPU_VRAM_MAX_GB="${GPU_VRAM_MAX_GB:-16}"
 
-  if [[ -f "${CONFIG_FILE}" ]]; then
-    eval "$(python3 -c '
-import json, shlex
-d = json.load(open("'"${CONFIG_FILE}"'"))
-u = d.get("unsloth", {})
-vals = {
-  "transport": str(u.get("transport", "pct")),
-  "ctid": str(u.get("ctid", "107")),
-  "cfg_path": str(u.get("config_path_in_ct", "/opt/unsloth.env")),
-  "ssh_user": str(u.get("ssh_user", "root")),
-  "ssh_host": str(u.get("ssh_host", "")),
-  "ssh_port": str(u.get("ssh_port", 22)),
-  "ssh_password": str(u.get("ssh_password", "")),
-}
-for k, v in vals.items():
-    print(f"{k}={shlex.quote(v)}")
-')"
-  fi
+# Colori ANSI
+RED='\033[1;31m'
+GREEN='\033[1;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[1;34m'
+CYAN='\033[1;36m'
+MAGENTA='\033[1;35m'
+BOLD='\033[1m'
+NC='\033[0m'
 
-  echo "[RESTORE] Ripristino configurazione originale (${orig_file}) verso ${cfg_path}..."
-  if [[ "${transport}" == "ssh" && -n "${ssh_host}" ]]; then
-    if [[ -n "${ssh_password}" ]] && command -v sshpass >/dev/null 2>&1; then
-      sshpass -p "${ssh_password}" scp -P "${ssh_port}" -o StrictHostKeyChecking=accept-new "${orig_file}" "${ssh_user}@${ssh_host}:${cfg_path}" || true
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo -e "${RED}Errore: esegui questo script come root sull'host Proxmox.${NC}"
+  exit 1
+fi
+
+ensure_orchestrator_files() {
+  mkdir -p "$ORCH_DIR" /mnt/ramdisk/models /mnt/ramdisk/workspace
+
+  if [[ ! -f "$ORCH_CFG" ]]; then
+    local gen_token
+    if command -v openssl >/dev/null 2>&1; then
+      gen_token="$(openssl rand -hex 24)"
     else
-      scp -P "${ssh_port}" -o StrictHostKeyChecking=accept-new "${orig_file}" "${ssh_user}@${ssh_host}:${cfg_path}" || true
+      gen_token="RDK-$(date +%s)-$$"
     fi
-  elif command -v pct >/dev/null 2>&1; then
-    if pct status "${ctid}" 2>/dev/null | grep -qi "running"; then
-      pct push "${ctid}" "${orig_file}" "${cfg_path}" || true
-    elif pct mount "${ctid}" >/dev/null 2>&1; then
-      local dest="/var/lib/lxc/${ctid}/rootfs/${cfg_path#/}"
-      mkdir -p "$(dirname "${dest}")"
-      cp -f "${orig_file}" "${dest}" || true
-      pct unmount "${ctid}" >/dev/null 2>&1 || true
-    fi
-  fi
-}
+    [[ -n "${WEB_TOKEN:-}" ]] && gen_token="$WEB_TOKEN"
 
-run_remove() {
-  step_msg "1/4 - Arresto e disabilitazione dei servizi systemd dell'orchestratore"
-  systemctl stop ramdisk-orchestrator.service 2>/dev/null || true
-  systemctl disable ramdisk-orchestrator.service 2>/dev/null || true
-  systemctl stop unsloth-config-restore.service 2>/dev/null || true
-  systemctl disable unsloth-config-restore.service 2>/dev/null || true
-  echo "[OK] Servizi ramdisk-orchestrator.service e unsloth-config-restore.service fermati e disabilitati."
-
-  step_msg "2/4 - Rimozione delle unit file systemd e ricaricamento del daemon"
-  rm -f "${ORCH_UNIT}" "${REST_UNIT}"
-  systemctl daemon-reload
-  systemctl reset-failed 2>/dev/null || true
-  echo "[OK] File di servizio eliminati e daemon systemd ricaricato."
-
-  step_msg "3/4 - Ripristino della configurazione originale e rimozione directory applicativa"
-  restore_orig_from_backup
-  rm -rf "${APP_DIR}"
-  echo "[OK] Directory applicativa ${APP_DIR} rimossa."
-
-  step_msg "4/4 - Rimozione dei backup di configurazione in ${BACKUP_DIR}"
-  rm -rf "${BACKUP_DIR}"
-  echo "[OK] Directory di backup ${BACKUP_DIR} rimossa. Disinstallazione completata."
-}
-
-if [[ "${1:-}" == "--remove" ]]; then
-  run_remove
-  exit 0
-fi
-
-step_msg "1/6 - Preparazione directory di lavoro, backup e RAMDisk"
-mkdir -p "${APP_DIR}" "${BACKUP_DIR}" /mnt/ramdisk/models
-echo "[OK] Verificate directory: ${APP_DIR}, ${BACKUP_DIR}, /mnt/ramdisk/models"
-
-pick_port() {
-  local p="$1"
-  if ! ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "(:|\b)${p}\$"; then
-    echo "$p"
-    return
-  fi
-  for cand in 8192 8193 8194 8200 8899 9090; do
-    if ! ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "(:|\b)${cand}\$"; then
-      echo "$cand"
-      return
-    fi
-  done
-  python3 -c 'import socket; s=socket.socket(); s.bind(("0.0.0.0", 0)); print(s.getsockname()[1]); s.close()'
-}
-
-step_msg "2/6 - Inizializzazione o verifica della configurazione in ${CONFIG_FILE}"
-if [[ ! -f "${CONFIG_FILE}" ]]; then
-  CHOSEN_PORT="$(pick_port "${DEFAULT_PORT}")"
-  WEB_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  cat <<EOF > "${CONFIG_FILE}"
+    cat > "$ORCH_CFG" <<EOF
 {
-  "listen_host": "0.0.0.0",
-  "listen_port": ${CHOSEN_PORT},
-  "web_token": "${WEB_TOKEN}",
+  "web_port": ${DEFAULT_WEB_PORT},
+  "web_token": "${gen_token}",
+  "target_ctid": ${DEFAULT_CTID},
+  "endpoint_url": "${DEFAULT_ENDPOINT}",
+  "vram_endpoint_url": "",
+  "config_path_in_ct": "${DEFAULT_CONFIG_PATH_IN_CT}",
+  "service_name": "${DEFAULT_SERVICE_NAME}",
+  "ramdisk_dir": "/mnt/ramdisk",
   "ramdisk_models_dir": "/mnt/ramdisk/models",
-  "backup_dir": "${BACKUP_DIR}",
-  "max_backups": 10,
-  "unsloth": {
-    "transport": "pct",
-    "ctid": "107",
-    "endpoint_url": "http://192.168.1.217:8888/v1",
-    "api_token": "",
-    "config_path_in_ct": "/opt/unsloth.env",
-    "service_name": "unsloth",
-    "hf_cache_host_path": "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub",
-    "ssh_user": "root",
-    "ssh_host": "",
-    "ssh_port": 22,
-    "ssh_password": ""
-  }
+  "ramdisk_max_gb": ${DEFAULT_RAMDISK_MAX_GB},
+  "gpu_vram_max_gb": ${DEFAULT_GPU_VRAM_MAX_GB}
 }
 EOF
-  chmod 600 "${CONFIG_FILE}"
-  echo "[INIT] Creato nuovo file ${CONFIG_FILE} (porta ${CHOSEN_PORT})."
-  echo "[INIT] Token Web UI: ${WEB_TOKEN}"
-else
-  chmod 600 "${CONFIG_FILE}"
-  echo "[KEEP] File ${CONFIG_FILE} già presente: mantengo impostazioni e token esistenti."
-fi
-
-step_msg "3/6 - Scrittura dello script di ripristino al boot (${APP_DIR}/restore_orig.py)"
-cat <<'EOF' > "${APP_DIR}/restore_orig.py"
-#!/usr/bin/env python3
+    echo -e "${GREEN}[ORCH] Creato nuovo $ORCH_CFG con token generato.${NC}"
+  else
+    echo -e "${CYAN}[ORCH] Preservato $ORCH_CFG esistente (token, porta ed endpoint mantenuti).${NC}"
+    python3 - <<PYEOF
 import json
-import shutil
-import subprocess
-from pathlib import Path
+path = "${ORCH_CFG}"
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+data.setdefault("web_port", ${DEFAULT_WEB_PORT})
+data.setdefault("target_ctid", ${DEFAULT_CTID})
+data.setdefault("endpoint_url", "${DEFAULT_ENDPOINT}")
+data.setdefault("vram_endpoint_url", "")
+data.setdefault("config_path_in_ct", "${DEFAULT_CONFIG_PATH_IN_CT}")
+data.setdefault("service_name", "${DEFAULT_SERVICE_NAME}")
+data.setdefault("ramdisk_dir", "/mnt/ramdisk")
+data.setdefault("ramdisk_models_dir", "/mnt/ramdisk/models")
+data.setdefault("ramdisk_max_gb", ${DEFAULT_RAMDISK_MAX_GB})
+data.setdefault("gpu_vram_max_gb", ${DEFAULT_GPU_VRAM_MAX_GB})
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PYEOF
+  fi
 
-CONFIG_PATH = Path("/opt/ramdisk-orchestrator/config.json")
-ORIG_BACKUP = Path("/var/backups/unsloth-configs/unsloth_config.orig")
-
-
-def run_cmd(cmd):
-    return subprocess.run(cmd, text=True, capture_output=True)
-
-
-def main():
-    if not ORIG_BACKUP.exists():
-        print("[RESTORE] Nessuno snapshot unsloth_config.orig presente, nulla da ripristinare.")
-        return
-
-    cfg = {}
-    if CONFIG_PATH.exists():
-        try:
-            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception as e:
-            print(f"[RESTORE] Errore lettura config.json: {e}")
-
-    u = cfg.get("unsloth", {})
-    transport = u.get("transport", "pct")
-    ctid = str(u.get("ctid", "107"))
-    target_path = u.get("config_path_in_ct", "/opt/unsloth.env")
-
-    if transport == "ssh" and u.get("ssh_host"):
-        port = str(u.get("ssh_port", 22))
-        user = u.get("ssh_user", "root")
-        host = u.get("ssh_host")
-        password = u.get("ssh_password", "")
-        base_scp = ["scp", "-P", port, "-o", "StrictHostKeyChecking=accept-new"]
-        if password:
-            base_scp = ["sshpass", "-p", password] + base_scp
-        res = run_cmd(base_scp + [str(ORIG_BACKUP), f"{user}@{host}:{target_path}"])
-        print(f"[RESTORE] SSH rc={res.returncode} {res.stdout.strip()} {res.stderr.strip()}")
-        return
-
-    status = run_cmd(["pct", "status", ctid])
-    if "running" in status.stdout.lower():
-        res = run_cmd(["pct", "push", ctid, str(ORIG_BACKUP), target_path])
-        print(f"[RESTORE] pct push CT {ctid} -> {target_path} rc={res.returncode} {res.stderr.strip()}")
-    else:
-        mnt = run_cmd(["pct", "mount", ctid])
-        if mnt.returncode == 0:
-            try:
-                rootfs_res = run_cmd(["pct", "config", ctid])
-                mp = None
-                for line in rootfs_res.stdout.splitlines():
-                    if line.startswith("rootfs:"):
-                        mp = f"/var/lib/lxc/{ctid}/rootfs"
-                        break
-                if mp and Path(mp).exists():
-                    dest = Path(mp) / target_path.lstrip("/")
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(ORIG_BACKUP, dest)
-                    print(f"[RESTORE] Copiato su rootfs fermo: {dest}")
-            finally:
-                run_cmd(["pct", "unmount", ctid])
-        else:
-            print(f"[RESTORE] Impossibile montare CT {ctid}: {mnt.stderr.strip()}")
-
-
-if __name__ == "__main__":
-    main()
-EOF
-chmod +x "${APP_DIR}/restore_orig.py"
-echo "[OK] Aggiornato e reso eseguibile ${APP_DIR}/restore_orig.py."
-
-step_msg "4/6 - Scrittura del server web e orchestratore (${APP_DIR}/app.py)"
-cat <<'EOF' > "${APP_DIR}/app.py"
-#!/usr/bin/env python3
-import glob
-import http.server
+  local tmp_app
+  tmp_app="$(mktemp)"
+  cat > "$tmp_app" <<'PYEOF'
 import json
 import os
-import shutil
-import socketserver
 import subprocess
-import tempfile
-import urllib.error
-import urllib.request
-from datetime import datetime
-from pathlib import Path
-from urllib.parse import urlparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
-CONFIG_PATH = Path("/opt/ramdisk-orchestrator/config.json")
+CFG_PATH = "/opt/ramdisk-orchestrator/config.json"
 
 
-def load_config():
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    cfg.setdefault("listen_host", "0.0.0.0")
-    cfg.setdefault("listen_port", 8192)
-    cfg.setdefault("web_token", "")
-    cfg.setdefault("ramdisk_models_dir", "/mnt/ramdisk/models")
-    cfg.setdefault("backup_dir", "/var/backups/unsloth-configs")
-    cfg.setdefault("max_backups", 10)
-    u = cfg.setdefault("unsloth", {})
-    u.setdefault("transport", "pct")
-    u.setdefault("ctid", "107")
-    u.setdefault("endpoint_url", "http://192.168.1.217:8888/v1")
-    u.setdefault("api_token", "")
-    u.setdefault("config_path_in_ct", "/opt/unsloth.env")
-    u.setdefault("service_name", "unsloth")
-    u.setdefault("hf_cache_host_path", "/rpool/data/subvol-107-disk-0/opt/unsloth_data/huggingface/hub")
-    u.setdefault("ssh_user", "root")
-    u.setdefault("ssh_host", "")
-    u.setdefault("ssh_port", 22)
-    u.setdefault("ssh_password", "")
-    return cfg
+def load_cfg():
+    with open(CFG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
-def save_config(cfg):
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    os.chmod(CONFIG_PATH, 0o600)
-
-
-def run_cmd(cmd):
-    return subprocess.run(cmd, text=True, capture_output=True)
-
-
-def get_dir_size_gb(path_str):
-    p = Path(path_str)
-    if not p.exists():
-        return 0.0
-    seen_inodes = set()
-    total_bytes = 0
-    for root, _, files in os.walk(p, followlinks=False):
-        for name in files:
-            fp = Path(root) / name
-            try:
-                st = os.stat(fp, follow_symlinks=True)
-                key = (st.st_dev, st.st_ino)
-                if st.st_ino != 0 and key in seen_inodes:
-                    continue
-                if st.st_ino != 0:
-                    seen_inodes.add(key)
-                total_bytes += st.st_size
-            except OSError:
-                continue
-    return round(total_bytes / (1024 ** 3), 2)
-
-
-def classify_model(model_id):
-    low = model_id.lower()
-    if any(k in low for k in ["embed", "bge", "e5", "nomic", "rerank", "triage", "mini", "0.5b", "0.6b", "1.5b"]):
-        return "Embedding & Fast Triage"
-    if any(k in low for k in ["coder", "code", "devstral", "qwen2.5-coder", "deepseek-coder", "starcoder"]):
-        return "Coding"
-    return "System Architect & Ragionamento"
-
-
-def discover_models(cfg):
-    models_map = {}
-    u = cfg["unsloth"]
-    ep = u.get("endpoint_url", "").rstrip("/")
-    if ep:
-        req = urllib.request.Request(f"{ep}/models")
-        if u.get("api_token"):
-            req.add_header("Authorization", f"Bearer {u['api_token']}")
-        try:
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                for item in data.get("data", []):
-                    mid = item.get("id")
-                    if mid:
-                        models_map[mid] = {
-                            "id": mid,
-                            "size_gb": 0.0,
-                            "vram_est_gb": 4.0,
-                            "role": classify_model(mid),
-                            "source": "api",
-                            "cache_dir": "",
-                        }
-        except (urllib.error.URLError, TimeoutError, ValueError):
-            pass
-
-    cache_host = Path(u.get("hf_cache_host_path", ""))
-    ramdisk_dir = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
-    if cache_host.exists():
-        for entry in sorted(cache_host.iterdir()):
-            if entry.is_dir() and entry.name.startswith("models--"):
-                parts = entry.name.split("--")
-                mid = "/".join(parts[1:]) if len(parts) > 2 else entry.name
-                sz = get_dir_size_gb(entry)
-                vram_est = round(max(2.0, sz * 1.15), 2) if sz > 0 else 4.0
-                in_rd = (ramdisk_dir / entry.name).exists()
-                prev = models_map.get(mid, {})
-                models_map[mid] = {
-                    "id": mid,
-                    "size_gb": sz if sz > 0 else prev.get("size_gb", 0.0),
-                    "vram_est_gb": vram_est,
-                    "role": classify_model(mid),
-                    "source": "cache+api" if prev else "cache",
-                    "cache_dir": str(entry),
-                    "in_ramdisk": in_rd,
-                }
-
-    for mid, info in models_map.items():
-        info.setdefault("in_ramdisk", False)
-    return sorted(models_map.values(), key=lambda x: x["id"].lower())
-
-
-def ct_pull(cfg, remote_path, local_path):
-    u = cfg["unsloth"]
-    if u.get("transport") == "ssh" and u.get("ssh_host"):
-        cmd = ["scp", "-P", str(u.get("ssh_port", 22)), "-o", "StrictHostKeyChecking=accept-new"]
-        if u.get("ssh_password"):
-            cmd = ["sshpass", "-p", u["ssh_password"]] + cmd
-        cmd += [f"{u.get('ssh_user','root')}@{u['ssh_host']}:{remote_path}", local_path]
-        return run_cmd(cmd)
-    return run_cmd(["pct", "pull", str(u.get("ctid", "107")), remote_path, local_path])
-
-
-def ct_push(cfg, local_path, remote_path):
-    u = cfg["unsloth"]
-    if u.get("transport") == "ssh" and u.get("ssh_host"):
-        cmd = ["scp", "-P", str(u.get("ssh_port", 22)), "-o", "StrictHostKeyChecking=accept-new"]
-        if u.get("ssh_password"):
-            cmd = ["sshpass", "-p", u["ssh_password"]] + cmd
-        cmd += [local_path, f"{u.get('ssh_user','root')}@{u['ssh_host']}:{remote_path}"]
-        return run_cmd(cmd)
-    return run_cmd(["pct", "push", str(u.get("ctid", "107")), local_path, remote_path])
-
-
-def ct_restart_service(cfg):
-    u = cfg["unsloth"]
-    svc = u.get("service_name", "unsloth").strip()
-    if not svc:
-        return True, "Nessun servizio configurato per il riavvio."
-    if u.get("transport") == "ssh" and u.get("ssh_host"):
-        cmd = ["ssh", "-p", str(u.get("ssh_port", 22)), "-o", "StrictHostKeyChecking=accept-new"]
-        if u.get("ssh_password"):
-            cmd = ["sshpass", "-p", u["ssh_password"]] + cmd
-        cmd += [f"{u.get('ssh_user','root')}@{u['ssh_host']}", f"systemctl restart {svc}"]
-        res = run_cmd(cmd)
-    else:
-        res = run_cmd(["pct", "exec", str(u.get("ctid", "107")), "--", "systemctl", "restart", svc])
-    if res.returncode == 0:
-        return True, f"Servizio '{svc}' riavviato con successo."
-    return False, f"Avviso riavvio '{svc}': {(res.stderr or res.stdout).strip()}"
-
-
-def update_env_content(content: str, ramdisk_dir: str) -> str:
-    lines = content.splitlines()
-    new_line = f"HF_HUB_CACHE={ramdisk_dir}"
-    replaced = False
-    out = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("HF_HUB_CACHE=") or stripped.startswith("export HF_HUB_CACHE="):
-            out.append(new_line)
-            replaced = True
-        else:
-            out.append(line.replace("/opt/unsloth_data/huggingface/hub", ramdisk_dir))
-    if not replaced:
-        out.append(new_line)
-    return "\n".join(out) + "\n"
-
-
-def rotate_backups(backup_dir: Path, max_backups: int):
-    baks = sorted(glob.glob(str(backup_dir / "unsloth_config_*.bak")))
-    while len(baks) > max_backups:
-        oldest = baks.pop(0)
-        try:
-            Path(oldest).unlink(missing_ok=True)
-        except OSError:
-            pass
-    return len(baks)
-
-
-def get_ramdisk_stats(ramdisk_dir_str):
-    p = Path(ramdisk_dir_str)
-    p.mkdir(parents=True, exist_ok=True)
-    st = os.statvfs(p)
-    total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 2)
-    free_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 2)
-    used_gb = round(max(0.0, total_gb - free_gb), 2)
-    return {"total_gb": total_gb, "used_gb": used_gb, "free_gb": free_gb}
-
-
-def apply_ramdisk_start(cfg, selected_ids, clean_unselected=True):
-    logs = []
-    ramdisk_dir = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
-    ramdisk_dir.mkdir(parents=True, exist_ok=True)
-    backup_dir = Path(cfg.get("backup_dir", "/var/backups/unsloth-configs"))
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    max_backups = int(cfg.get("max_backups", 10))
-
-    models = discover_models(cfg)
-    by_id = {m["id"]: m for m in models}
-    wanted_folders = set()
-
-    for mid in selected_ids:
-        m = by_id.get(mid)
-        if m and m.get("cache_dir"):
-            src = Path(m["cache_dir"])
-            wanted_folders.add(src.name)
-
-    if clean_unselected:
-        for entry in ramdisk_dir.iterdir():
-            if entry.name.startswith("models--") and entry.name not in wanted_folders:
-                if entry.is_symlink() or entry.is_file():
-                    entry.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(entry, ignore_errors=True)
-                logs.append(f"Rimosso dal RAMDisk: {entry.name}")
-
-    for mid in selected_ids:
-        m = by_id.get(mid)
-        if not m or not m.get("cache_dir"):
-            logs.append(f"Saltato '{mid}': cache locale non trovata.")
-            continue
-        src = Path(m["cache_dir"])
-        dst = ramdisk_dir / src.name
-        if dst.exists():
-            logs.append(f"Già presente in RAMDisk: {mid}")
-            continue
-        tmp_dst = ramdisk_dir / f".tmp_{src.name}"
-        if tmp_dst.exists():
-            shutil.rmtree(tmp_dst, ignore_errors=True)
-        shutil.copytree(src, tmp_dst, symlinks=False)
-        tmp_dst.rename(dst)
-        logs.append(f"Copiato {mid} in {dst}")
-
-    remote_cfg = cfg["unsloth"].get("config_path_in_ct", "/opt/unsloth.env")
-    with tempfile.NamedTemporaryFile("w+", delete=False) as tf:
-        local_tmp = tf.name
+def get_ramdisk_stats(cfg):
+    rd_dir = cfg.get("ramdisk_dir", "/mnt/ramdisk")
+    fallback_max = float(cfg.get("ramdisk_max_gb", 40))
     try:
-        pull_res = ct_pull(cfg, remote_cfg, local_tmp)
-        if pull_res.returncode == 0:
-            orig_snap = backup_dir / "unsloth_config.orig"
-            if not orig_snap.exists():
-                shutil.copy2(local_tmp, orig_snap)
-                logs.append("Creato snapshot originale immutabile (unsloth_config.orig).")
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            bak_file = backup_dir / f"unsloth_config_{stamp}.bak"
-            shutil.copy2(local_tmp, bak_file)
-            cnt = rotate_backups(backup_dir, max_backups)
-            logs.append(f"Backup creato: {bak_file.name} (totale salvati: {cnt}/{max_backups})")
-            original_text = Path(local_tmp).read_text(encoding="utf-8")
-        else:
-            logs.append(f"Nota: impossibile leggere {remote_cfg} dal CT ({pull_res.stderr.strip()}), genero base .env.")
-            original_text = "UNSLOTH_STUDIO_HOME=/opt/unsloth\nHF_HOME=/opt/unsloth_data/huggingface\n"
-
-        updated_text = update_env_content(original_text, str(ramdisk_dir))
-        Path(local_tmp).write_text(updated_text, encoding="utf-8")
-        push_res = ct_push(cfg, local_tmp, remote_cfg)
-        if push_res.returncode == 0:
-            logs.append(f"Configurazione aggiornata inviata a {remote_cfg}")
-        else:
-            logs.append(f"Errore invio {remote_cfg}: {push_res.stderr.strip()}")
-    finally:
-        Path(local_tmp).unlink(missing_ok=True)
-
-    ok_srv, msg_srv = ct_restart_service(cfg)
-    logs.append(msg_srv)
-    return {"ok": ok_srv, "logs": logs, "ramdisk": get_ramdisk_stats(ramdisk_dir)}
+        st = os.statvfs(rd_dir)
+        total_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 2)
+        free_gb = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 2)
+        used_gb = round(max(0.0, total_gb - free_gb), 2)
+        return {"total_gb": total_gb, "used_gb": used_gb, "free_gb": free_gb, "source": "statvfs"}
+    except Exception:
+        return {"total_gb": fallback_max, "used_gb": 0.0, "free_gb": fallback_max, "source": "config"}
 
 
-def clear_ramdisk(cfg):
-    ramdisk_dir = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
-    ramdisk_dir.mkdir(parents=True, exist_ok=True)
-    removed = 0
-    for entry in ramdisk_dir.iterdir():
-        if entry.is_symlink() or entry.is_file():
-            entry.unlink(missing_ok=True)
-        else:
-            shutil.rmtree(entry, ignore_errors=True)
-        removed += 1
-    return {"ok": True, "removed": removed, "ramdisk": get_ramdisk_stats(ramdisk_dir)}
+def update_env_file_in_ct(ctid, env_path, updates):
+    py_script = f"""
+import os
+path = {env_path!r}
+updates = {updates!r}
+os.makedirs(os.path.dirname(path) or "/", exist_ok=True)
+lines = []
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+seen = set()
+out = []
+for line in lines:
+    stripped = line.strip()
+    if "=" in stripped and not stripped.startswith("#"):
+        key = stripped.split("=", 1)[0].strip()
+        if key in updates:
+            out.append(f"{{key}}={{updates[key]}}")
+            seen.add(key)
+            continue
+    out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{{k}}={{v}}")
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\\n".join(out) + "\\n")
+print("UPDATED", path)
+"""
+    cmd = ["pct", "exec", str(ctid), "--", "python3", "-c", py_script]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "pct exec error")
+    return res.stdout.strip()
 
 
-HTML_PAGE = """<!doctype html>
+def restart_service_in_ct(ctid, service_name):
+    cmd = [
+        "pct",
+        "exec",
+        str(ctid),
+        "--",
+        "bash",
+        "-c",
+        f"systemctl restart {service_name} 2>/dev/null || service {service_name} restart",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "service restart error")
+    return f"Service {service_name} restarted on CT {ctid}"
+
+
+HTML_PAGE = """<!DOCTYPE html>
 <html lang="it">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Proxmox RAMDisk & Unsloth Orchestrator</title>
+  <meta charset="utf-8" />
+  <title>RAMDisk Manager & Orchestrator</title>
   <style>
-    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
-    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
-    .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
-    .model-item { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
-    button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
-    button.warn { background: #b91c1c; }
-    button.sec { background: #475569; }
-    input, select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 6px 10px; }
-    pre { background: #020617; padding: 12px; border-radius: 8px; overflow: auto; max-height: 260px; white-space: pre-wrap; }
-    .muted { color: #94a3b8; font-size: 0.9em; }
+    body { font-family: monospace; background: #0055aa; color: #ffffff; margin: 0; padding: 20px; }
+    .box { background: #003a75; border: 2px solid #ffffff; padding: 16px; max-width: 900px; margin: 0 auto; }
+    h1 { margin-top: 0; color: #ffaa00; font-size: 20px; }
+    button { background: #ff8800; color: #000000; border: 2px solid #ffffff; padding: 8px 14px; font-weight: bold; cursor: pointer; margin-right: 8px; }
+    pre { background: #000000; color: #00ff88; padding: 12px; border: 1px solid #ffffff; overflow-x: auto; white-space: pre-wrap; }
+    .row { margin: 10px 0; }
+    input { padding: 6px; width: 320px; font-family: monospace; }
   </style>
 </head>
 <body>
-  <div id="loginBox" class="card" style="max-width:420px;margin:60px auto;display:none;">
-    <h2>Accesso Orchestratore</h2>
-    <p class="muted">Inserisci il token configurato.</p>
-    <input id="tokenInput" type="password" placeholder="Web Token" style="width:100%;box-sizing:border-box;margin-bottom:10px;">
-    <button id="loginBtn" style="width:100%;">Accedi</button>
+  <div class="box">
+    <h1>RAMDISK MANAGER & UNSLOTH ORCHESTRATOR</h1>
+    <div class="row">
+      <label>Token: <input id="tokenInput" type="password" placeholder="Inserisci token" /></label>
+      <button onclick="saveTokenAndRefresh()">Salva & Aggiorna</button>
+    </div>
+    <div class="row">
+      <button onclick="callAction('status')">Stato RAMDisk</button>
+      <button onclick="callAction('enable_ramdisk')">Attiva RAMDisk su /opt/unsloth.env & Riavvia</button>
+    </div>
+    <pre id="output">In attesa di comando...</pre>
   </div>
-
-  <div id="appBox" style="display:none;">
-    <div class="card">
-      <div class="row">
-        <div>
-          <h2 style="margin:0;">Proxmox RAMDisk Orchestrator</h2>
-          <div id="rdStats" class="muted">Caricamento...</div>
-        </div>
-        <div class="row">
-          <span id="selStats">Selezionati: 0.00 GB | Picco VRAM: 0.00 GB</span>
-          <button id="startBtn">Start RAMDisk</button>
-          <button id="clearBtn" class="warn">Svuota RAMDisk</button>
-          <button id="refreshBtn" class="sec">Aggiorna</button>
-        </div>
-      </div>
-      <label class="muted" style="display:inline-block;margin-top:10px;">
-        <input type="checkbox" id="cleanUnselected" checked> Rimuovi automaticamente modelli non selezionati all'avvio
-      </label>
-    </div>
-
-    <div class="cols">
-      <div class="card"><h3>1. Coding</h3><div id="col-coding"></div></div>
-      <div class="card"><h3>2. System Architect &amp; Ragionamento</h3><div id="col-arch"></div></div>
-      <div class="card"><h3>3. Embedding &amp; Fast Triage</h3><div id="col-embed"></div></div>
-    </div>
-
-    <div class="card">
-      <h3>Autenticazione &amp; Connessioni</h3>
-      <div class="row" style="justify-content:flex-start;gap:16px;">
-        <label>Trasporto <select id="cfgTransport"><option value="pct">pct</option><option value="ssh">ssh</option></select></label>
-        <label>CTID <input id="cfgCtid" style="width:80px;"></label>
-        <label>Endpoint API <input id="cfgEndpoint" style="width:240px;"></label>
-        <label>File nel CT <input id="cfgPathInCt" style="width:210px;"></label>
-        <label>Servizio <input id="cfgService" style="width:160px;"></label>
-        <label>Cache Host <input id="cfgCacheHost" style="width:320px;"></label>
-        <button id="saveCfgBtn">Salva Connessione</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h3>Log Operazioni</h3>
-      <pre id="logBox">Pronto.</pre>
-    </div>
-  </div>
-
-<script>
-let TOKEN = localStorage.getItem("ramdisk_token") || "";
-let STATE = null;
-
-function appendLog(lines) {
-  const box = document.getElementById("logBox");
-  const txt = Array.isArray(lines) ? lines.join("\\n") : String(lines);
-  box.textContent = (box.textContent === "Pronto." ? "" : box.textContent + "\\n") + txt;
-  box.scrollTop = box.scrollHeight;
-}
-
-async function api(path, opts = {}) {
-  opts.headers = Object.assign({ "X-Auth-Token": TOKEN, "Content-Type": "application/json" }, opts.headers || {});
-  const res = await fetch(path, opts);
-  if (res.status === 401) {
-    document.getElementById("appBox").style.display = "none";
-    document.getElementById("loginBox").style.display = "block";
-    throw new Error("Non autenticato");
-  }
-  return res.json();
-}
-
-function getSelectedIds() {
-  return Array.from(document.querySelectorAll(".model-chk:checked")).map(el => el.value);
-}
-
-function updateSelStats() {
-  const ids = getSelectedIds();
-  const byId = Object.fromEntries((STATE.models || []).map(m => [m.id, m]));
-  let sumGb = 0, peakVram = 0;
-  for (const id of ids) {
-    const m = byId[id];
-    if (m) {
-      sumGb += Number(m.size_gb || 0);
-      peakVram = Math.max(peakVram, Number(m.vram_est_gb || 0));
+  <script>
+    function extractToken() {
+      const q = new URLSearchParams(window.location.search).get("token");
+      if (q) return q;
+      const h = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token");
+      if (h) return h;
+      return localStorage.getItem("ramdisk_webui_token") || "";
     }
-  }
-  document.getElementById("selStats").textContent =
-    `Selezionati: ${sumGb.toFixed(2)} GB | Picco VRAM (1 modello): ${peakVram.toFixed(2)} GB`;
-}
-
-function renderState(data) {
-  STATE = data;
-  document.getElementById("loginBox").style.display = "none";
-  document.getElementById("appBox").style.display = "block";
-
-  const rd = data.ramdisk;
-  document.getElementById("rdStats").textContent =
-    `RAMDisk (${data.config.ramdisk_models_dir}): Occupato ${rd.used_gb} / ${rd.total_gb} GB (Liberi ${rd.free_gb} GB)`;
-
-  const cols = {
-    "Coding": document.getElementById("col-coding"),
-    "System Architect & Ragionamento": document.getElementById("col-arch"),
-    "Embedding & Fast Triage": document.getElementById("col-embed")
-  };
-  Object.values(cols).forEach(el => el.innerHTML = "");
-
-  for (const m of (data.models || [])) {
-    const div = document.createElement("div");
-    div.className = "model-item";
-    div.innerHTML = `
-      <label style="display:flex;gap:8px;align-items:flex-start;">
-        <input type="checkbox" class="model-chk" value="${m.id}" ${m.in_ramdisk ? "checked" : ""}>
-        <div>
-          <strong>${m.id}</strong><br>
-          <span class="muted">Peso: ${m.size_gb} GB | VRAM stima: ~${m.vram_est_gb} GB ${m.in_ramdisk ? "| [In RAMDisk]" : ""}</span>
-        </div>
-      </label>
-    `;
-    div.querySelector(".model-chk").addEventListener("change", updateSelStats);
-    (cols[m.role] || cols["System Architect & Ragionamento"]).appendChild(div);
-  }
-
-  const u = data.config.unsloth;
-  document.getElementById("cfgTransport").value = u.transport || "pct";
-  document.getElementById("cfgCtid").value = u.ctid || "107";
-  document.getElementById("cfgEndpoint").value = u.endpoint_url || "";
-  document.getElementById("cfgPathInCt").value = u.config_path_in_ct || "/opt/unsloth.env";
-  document.getElementById("cfgService").value = u.service_name || "unsloth";
-  document.getElementById("cfgCacheHost").value = u.hf_cache_host_path || "";
-  updateSelStats();
-}
-
-async function loadState() {
-  try {
-    const data = await api("/api/state");
-    renderState(data);
-  } catch (e) {}
-}
-
-document.getElementById("loginBtn").addEventListener("click", async () => {
-  TOKEN = document.getElementById("tokenInput").value.trim();
-  localStorage.setItem("ramdisk_token", TOKEN);
-  await loadState();
-});
-
-document.getElementById("refreshBtn").addEventListener("click", loadState);
-
-document.getElementById("startBtn").addEventListener("click", async () => {
-  const ids = getSelectedIds();
-  const clean = document.getElementById("cleanUnselected").checked;
-  appendLog(`Avvio staging per ${ids.length} modelli...`);
-  const res = await api("/api/start", { method: "POST", body: JSON.stringify({ models: ids, clean_unselected: clean }) });
-  appendLog(res.logs || JSON.stringify(res));
-  await loadState();
-});
-
-document.getElementById("clearBtn").addEventListener("click", async () => {
-  if (!confirm("Eliminare tutti i modelli presenti nel RAMDisk?")) return;
-  const res = await api("/api/clear-ramdisk", { method: "POST", body: "{}" });
-  appendLog(`RAMDisk svuotato (${res.removed} elementi rimossi). Occupato: ${res.ramdisk.used_gb} GB`);
-  await loadState();
-});
-
-document.getElementById("saveCfgBtn").addEventListener("click", async () => {
-  const payload = {
-    unsloth: {
-      transport: document.getElementById("cfgTransport").value,
-      ctid: document.getElementById("cfgCtid").value.trim(),
-      endpoint_url: document.getElementById("cfgEndpoint").value.trim(),
-      config_path_in_ct: document.getElementById("cfgPathInCt").value.trim(),
-      service_name: document.getElementById("cfgService").value.trim(),
-      hf_cache_host_path: document.getElementById("cfgCacheHost").value.trim()
+    const tokenInput = document.getElementById("tokenInput");
+    const initialToken = extractToken();
+    if (initialToken) {
+      localStorage.setItem("ramdisk_webui_token", initialToken);
+      tokenInput.value = initialToken;
     }
-  };
-  const res = await api("/api/config", { method: "POST", body: JSON.stringify(payload) });
-  appendLog(res.message || "Configurazione salvata.");
-  await loadState();
-});
-
-loadState();
-</script>
+    function saveTokenAndRefresh() {
+      localStorage.setItem("ramdisk_webui_token", tokenInput.value.trim());
+      callAction("status");
+    }
+    async function callAction(action) {
+      const tok = tokenInput.value.trim() || localStorage.getItem("ramdisk_webui_token") || "";
+      const out = document.getElementById("output");
+      try {
+        const res = await fetch("/api/" + action, {
+          method: action === "status" ? "GET" : "POST",
+          headers: { "X-Auth-Token": tok, "Content-Type": "application/json" },
+          body: action === "status" ? undefined : JSON.stringify({ hf_hub_cache: "/mnt/ramdisk/models" })
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2) + "\\n";
+      } catch (err) {
+        out.textContent = "Errore: " + err.message + "\\n";
+      }
+    }
+    if (initialToken) { callAction("status"); }
+  </script>
 </body>
 </html>
 """
 
 
-class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
+class Handler(BaseHTTPRequestHandler):
+    def _authorized(self):
+        cfg = load_cfg()
+        expected = str(cfg.get("web_token", ""))
+        hdr = self.headers.get("X-Auth-Token", "")
+        q = parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        return bool(expected) and (hdr == expected or q == expected)
 
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        return
-
-    def _check_auth(self):
-        cfg = load_config()
-        expected = cfg.get("web_token", "")
-        if not expected:
-            return True
-        got = self.headers.get("X-Auth-Token", "")
-        return got == expected
-
-    def _send_json(self, code, payload):
-        body = json.dumps(payload).encode("utf-8")
+    def _json_resp(self, code, payload):
+        body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -766,8 +255,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = urlparse(self.path).path
-        if path == "/":
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
             body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -775,84 +264,86 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if not self._check_auth():
-            self._send_json(401, {"error": "Unauthorized"})
-            return
-        if path == "/api/state":
-            cfg = load_config()
-            safe_cfg = json.loads(json.dumps(cfg))
-            safe_cfg["web_token"] = "***" if safe_cfg.get("web_token") else ""
-            self._send_json(200, {
-                "config": safe_cfg,
-                "ramdisk": get_ramdisk_stats(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")),
-                "models": discover_models(cfg),
+
+        if parsed.path == "/api/status":
+            if not self._authorized():
+                self._json_resp(401, {"error": "Unauthorized"})
+                return
+            cfg = load_cfg()
+            self._json_resp(200, {
+                "ramdisk": get_ramdisk_stats(cfg),
+                "target_ctid": cfg.get("target_ctid"),
+                "endpoint_url": cfg.get("endpoint_url"),
+                "config_path_in_ct": cfg.get("config_path_in_ct"),
+                "service_name": cfg.get("service_name"),
             })
             return
-        self._send_json(404, {"error": "Not found"})
+
+        self._json_resp(404, {"error": "Not found"})
 
     def do_POST(self):
-        if not self._check_auth():
-            self._send_json(401, {"error": "Unauthorized"})
-            return
-        path = urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-        data = json.loads(raw or "{}")
-        cfg = load_config()
-
-        if path == "/api/start":
-            res = apply_ramdisk_start(
-                cfg,
-                data.get("models", []),
-                clean_unselected=bool(data.get("clean_unselected", True)),
-            )
-            self._send_json(200, res)
+        parsed = urlparse(self.path)
+        if not self._authorized():
+            self._json_resp(401, {"error": "Unauthorized"})
             return
 
-        if path == "/api/clear-ramdisk":
-            self._send_json(200, clear_ramdisk(cfg))
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            payload = {}
+
+        if parsed.path == "/api/enable_ramdisk":
+            cfg = load_cfg()
+            ctid = cfg.get("target_ctid", 107)
+            env_path = cfg.get("config_path_in_ct", "/opt/unsloth.env")
+            svc_name = cfg.get("service_name", "unsloth-studio")
+            cache_dir = payload.get("hf_hub_cache", cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
+            try:
+                upd = update_env_file_in_ct(ctid, env_path, {"HF_HUB_CACHE": cache_dir, "RAMDISK_ACTIVE": "1"})
+                rst = restart_service_in_ct(ctid, svc_name)
+                self._json_resp(200, {"ok": True, "env_update": upd, "service_restart": rst})
+            except Exception as exc:
+                self._json_resp(500, {"ok": False, "error": str(exc)})
             return
 
-        if path == "/api/config":
-            u_in = data.get("unsloth", {})
-            for k in ["transport", "ctid", "endpoint_url", "config_path_in_ct", "service_name", "hf_cache_host_path"]:
-                if k in u_in:
-                    cfg["unsloth"][k] = u_in[k]
-            save_config(cfg)
-            self._send_json(200, {"ok": True, "message": "Configurazione connessione aggiornata."})
-            return
+        self._json_resp(404, {"error": "Not found"})
 
-        self._send_json(404, {"error": "Not found"})
+    def log_message(self, fmt, *args):
+        return
 
 
 def main():
-    cfg = load_config()
-    host = cfg.get("listen_host", "0.0.0.0")
-    port = int(cfg.get("listen_port", 8192))
-    server = ThreadingHTTPServer((host, port), Handler)
-    print(f"[ORCHESTRATOR] In ascolto su http://{host}:{port}")
+    cfg = load_cfg()
+    port = int(cfg.get("web_port", 8192))
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print(f"RAMDisk Orchestrator listening on 0.0.0.0:{port}", flush=True)
     server.serve_forever()
 
 
 if __name__ == "__main__":
     main()
-EOF
-chmod +x "${APP_DIR}/app.py"
-echo "[OK] Aggiornato e reso eseguibile ${APP_DIR}/app.py."
+PYEOF
 
-step_msg "5/6 - Aggiornamento delle unit systemd (ramdisk-orchestrator e unsloth-config-restore)"
-TMP_ORCH_UNIT="$(mktemp)"
-TMP_REST_UNIT="$(mktemp)"
+  if [[ ! -f "$ORCH_APP" ]] || ! cmp -s "$tmp_app" "$ORCH_APP"; then
+    mv "$tmp_app" "$ORCH_APP"
+    chmod 755 "$ORCH_APP"
+  else
+    rm -f "$tmp_app"
+  fi
 
-cat <<EOF > "${TMP_ORCH_UNIT}"
+  local tmp_svc
+  tmp_svc="$(mktemp)"
+  cat > "$tmp_svc" <<EOF
 [Unit]
-Description=Proxmox RAMDisk & Unsloth Web Orchestrator
-After=network-online.target mnt-ramdisk.mount
-Wants=network-online.target
+Description=Proxmox RAMDisk Orchestrator WebUI & API
+After=network.target mnt-ramdisk.mount
+Wants=mnt-ramdisk.mount
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 ${APP_DIR}/app.py
+ExecStart=/usr/bin/python3 ${ORCH_APP}
 Restart=always
 RestartSec=3
 
@@ -860,57 +351,331 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-cat <<EOF > "${TMP_REST_UNIT}"
-[Unit]
-Description=Restore Original Unsloth Config Before Proxmox Guests Boot
-DefaultDependencies=no
-After=local-fs.target
-Before=pve-guests.service
+  local svc_changed=0
+  if [[ ! -f "$ORCH_SERVICE" ]] || ! cmp -s "$tmp_svc" "$ORCH_SERVICE"; then
+    mv "$tmp_svc" "$ORCH_SERVICE"
+    svc_changed=1
+  else
+    rm -f "$tmp_svc"
+  fi
 
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 ${APP_DIR}/restore_orig.py
+  if [[ "$svc_changed" -eq 1 ]]; then
+    systemctl daemon-reload
+  fi
+  systemctl enable --now ramdisk-orchestrator.service >/dev/null 2>&1 || true
+}
 
-[Install]
-WantedBy=multi-user.target
+get_ct_ip() {
+  local ctid="$1"
+  local ip=""
+  ip="$(pct exec "$ctid" -- ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
+  if [[ -z "$ip" ]]; then
+    ip="$(pct config "$ctid" 2>/dev/null | awk -F'[,=]' '/^net[0-9]+:/ {
+      for (i=1; i<=NF; i++) {
+        if ($i == "ip") {
+          split($(i+1), a, "/");
+          if (a[1] != "" && a[1] != "dhcp") { print a[1]; exit }
+        }
+      }
+    }')"
+  fi
+  echo "${ip:-N/D}"
+}
+
+get_webui_token() {
+  local ctid="$1"
+  local hostname="$2"
+  local token=""
+
+  token="$(pct exec "$ctid" -- bash -c '
+    for f in \
+      /etc/ramdisk-orchestrator.env \
+      /etc/workbench/config.env \
+      /opt/unsloth.env \
+      /opt/*/config.env \
+      /opt/*/.env \
+      /etc/default/webui* \
+      /etc/default/orchestrator*
+    do
+      if [ -f "$f" ]; then
+        val=$(grep -E "^(WEBUI_TOKEN|AUTH_TOKEN|API_TOKEN|TOKEN)=" "$f" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "\"'\''")
+        if [ -n "$val" ]; then
+          echo "$val"
+          exit 0
+        fi
+      fi
+    done
+  ' 2>/dev/null || true)"
+
+  if [[ -z "$token" ]]; then
+    token="CT${ctid}-${hostname//[^a-zA-Z0-9_-]/_}"
+  fi
+  echo "$token"
+}
+
+open_service_in_firefox() {
+  local url="$1"
+
+  if ! command -v firefox >/dev/null 2>&1; then
+    echo -e "${YELLOW}[BROWSER] Firefox non trovato sull'host: apri manualmente l'URL sopra.${NC}"
+    return 0
+  fi
+
+  local target_user=""
+  local target_uid=""
+  local target_disp="${DISPLAY:-}"
+  local target_wayland="${WAYLAND_DISPLAY:-}"
+
+  if [[ -z "$target_disp" && -z "$target_wayland" ]]; then
+    while IFS= read -r line; do
+      local sock_name disp_num
+      sock_name="$(basename "$line")"
+      disp_num="${sock_name#X}"
+      if [[ "$disp_num" =~ ^[0-9]+$ ]]; then
+        target_disp=":${disp_num}"
+        break
+      fi
+    done < <(find /tmp/.X11-unix -maxdepth 1 -type s -name "X*" 2>/dev/null | sort)
+  fi
+
+  if command -v loginctl >/dev/null 2>&1; then
+    while read -r _sid uid user _rest; do
+      if [[ -n "$user" && "$user" != "root" ]]; then
+        target_user="$user"
+        target_uid="$uid"
+        break
+      fi
+    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+  fi
+
+  local ff_profile="/tmp/ramdisk-manager-ff-profile"
+  mkdir -p "$ff_profile/chrome"
+
+  cat > "$ff_profile/chrome/userChrome.css" <<'EOF'
+#TabsToolbar { visibility: collapse !important; }
+#PersonalToolbar { visibility: collapse !important; }
 EOF
 
-UNIT_CHANGED=0
-if ! cmp -s "${TMP_ORCH_UNIT}" "${ORCH_UNIT}"; then
-  mv "${TMP_ORCH_UNIT}" "${ORCH_UNIT}"
-  UNIT_CHANGED=1
-  echo "[UPD] Aggiornato ${ORCH_UNIT}."
-else
-  rm -f "${TMP_ORCH_UNIT}"
-  echo "[KEEP] ${ORCH_UNIT} invariato."
-fi
+  cat > "$ff_profile/user.js" <<'EOF'
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.shell.checkDefaultBrowser", false);
+EOF
 
-if ! cmp -s "${TMP_REST_UNIT}" "${REST_UNIT}"; then
-  mv "${TMP_REST_UNIT}" "${REST_UNIT}"
-  UNIT_CHANGED=1
-  echo "[UPD] Aggiornato ${REST_UNIT}."
-else
-  rm -f "${TMP_REST_UNIT}"
-  echo "[KEEP] ${REST_UNIT} invariato."
-fi
+  if [[ -n "$target_user" && -n "$target_uid" ]]; then
+    chown -R "$target_user:$target_user" "$ff_profile" 2>/dev/null || true
+    local runtime_dir="/run/user/$target_uid"
+    if [[ -n "$target_disp" ]]; then
+      su - "$target_user" -c "DISPLAY='$target_disp' XDG_RUNTIME_DIR='$runtime_dir' nohup firefox --profile '$ff_profile' --new-window '$url' >/dev/null 2>&1 &" || true
+      echo -e "${GREEN}[BROWSER] Firefox avviato su $target_disp per utente $target_user.${NC}"
+      return 0
+    elif [[ -n "$target_wayland" ]]; then
+      su - "$target_user" -c "WAYLAND_DISPLAY='$target_wayland' XDG_RUNTIME_DIR='$runtime_dir' nohup firefox --profile '$ff_profile' --new-window '$url' >/dev/null 2>&1 &" || true
+      echo -e "${GREEN}[BROWSER] Firefox avviato su Wayland ($target_wayland) per utente $target_user.${NC}"
+      return 0
+    fi
+  fi
 
-step_msg "6/6 - Ricaricamento systemd e avvio del servizio orchestratore"
-if [[ "${UNIT_CHANGED}" -eq 1 ]]; then
-  systemctl daemon-reload
-  systemctl enable ramdisk-orchestrator.service unsloth-config-restore.service
-  echo "[OK] Daemon ricaricato e servizi abilitati al boot."
-fi
-systemctl restart ramdisk-orchestrator.service
-echo "[OK] Servizio ramdisk-orchestrator.service attivo e in esecuzione."
+  if [[ -n "$target_disp" ]]; then
+    DISPLAY="$target_disp" nohup firefox --profile "$ff_profile" --new-window "$url" >/dev/null 2>&1 &
+    echo -e "${GREEN}[BROWSER] Firefox avviato su DISPLAY=$target_disp.${NC}"
+  else
+    echo -e "${YELLOW}[BROWSER] Nessun display grafico (X11/Wayland) rilevato: impossibile aprire Firefox automaticamente.${NC}"
+  fi
+}
 
-echo ""
-echo "=================================================================="
-echo "INSTALLAZIONE COMPLETATA"
-echo "=================================================================="
-echo "Opzione di disinstallazione (--remove):"
-echo "  Per fermare ed eliminare tutti i servizi installati (ramdisk-orchestrator.service"
-echo "  e unsloth-config-restore.service), ripristinare la configurazione originale"
-echo "  (se presente lo snapshot unsloth_config.orig) e rimuovere ${APP_DIR}"
-echo "  e ${BACKUP_DIR}, esegui:"
-echo "    $0 --remove"
-echo "=================================================================="
+run_ramdisk_lxc_setup_and_report() {
+  ensure_orchestrator_files
+
+  local web_port="${DEFAULT_WEB_PORT}"
+  local web_token=""
+  if [[ -f "$ORCH_CFG" ]] && command -v python3 >/dev/null 2>&1; then
+    web_port="$(python3 -c "import json; d=json.load(open('${ORCH_CFG}')); print(d.get('web_port', '${web_port}'))" 2>/dev/null || echo "$web_port")"
+    web_token="$(python3 -c "import json; d=json.load(open('${ORCH_CFG}')); print(d.get('web_token', ''))" 2>/dev/null || true)"
+  fi
+  [[ -z "$web_token" ]] && web_token="RAMDISK-LOCAL-TOKEN"
+
+  local host_ip
+  host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  [[ -z "$host_ip" ]] && host_ip="127.0.0.1"
+
+  local host_root_hash
+  host_root_hash="$(awk -F: '$1 == "root" {print $2}' /etc/shadow)"
+  if [[ -z "$host_root_hash" || "$host_root_hash" == "!" || "$host_root_hash" == "*" ]]; then
+    echo -e "${RED}Errore: impossibile leggere l'hash password di root dall'host Proxmox.${NC}"
+    return 1
+  fi
+
+  local ssh_key="/root/.ssh/id_ed25519"
+  local ssh_pub="${ssh_key}.pub"
+  if [[ ! -f "$ssh_key" ]]; then
+    mkdir -p /root/.ssh && chmod 700 /root/.ssh
+    ssh-keygen -t ed25519 -N "" -f "$ssh_key" >/dev/null 2>&1
+  fi
+  local pub_key_content
+  pub_key_content="$(cat "$ssh_pub")"
+
+  mapfile -t conf_files < <(find "$LXC_CONF_DIR" -maxdepth 1 -type f -name "*.conf" | sort -V)
+  local report_rows=()
+  local ciclo=0
+
+  echo -e "\n${CYAN}================================================================================${NC}"
+  echo -e "${CYAN}${BOLD}        PROXMOX LXC RAMDISK + SSH + ROOT SYNC & REPORT ORCHESTRATOR           ${NC}"
+  echo -e "${CYAN}================================================================================${NC}"
+
+  for conf_file in "${conf_files[@]}"; do
+    ciclo=$((ciclo + 1))
+    local ctid hostname
+    ctid="$(basename "$conf_file" .conf)"
+    hostname="$(awk -F': ' '/^hostname:/ {print $2}' "$conf_file" | tr -d '[:space:]')"
+    [[ -z "$hostname" ]] && hostname="ct-$ctid"
+
+    echo -e "\n${BLUE}--------------------------------------------------------------------------------${NC}"
+    echo -e "${BOLD}[Ciclo #$ciclo] Container LXC $ctid ($hostname) — Config: $conf_file${NC}"
+    echo -e "${BLUE}--------------------------------------------------------------------------------${NC}"
+
+    # 1. Controllo e allineamento mountpoint mp0: /mnt/ramdisk,mp=/mnt/ramdisk
+    local mp_changed=0
+    local current_mp0
+    current_mp0="$(grep -E '^mp0:' "$conf_file" | head -n1 || true)"
+
+    if [[ -z "$current_mp0" ]]; then
+      echo -e "${YELLOW}  [MP0] Assente. Aggiungo: $EXPECTED_MP${NC}"
+      echo "$EXPECTED_MP" >> "$conf_file"
+      mp_changed=1
+    elif [[ "$current_mp0" != "$EXPECTED_MP" ]]; then
+      echo -e "${YELLOW}  [MP0] Diverso ('${current_mp0}'). Allineo a: '$EXPECTED_MP'${NC}"
+      sed -i "s|^mp0:.*|$EXPECTED_MP|" "$conf_file"
+      mp_changed=1
+    else
+      echo -e "${GREEN}  [MP0] Già allineato: $EXPECTED_MP${NC}"
+    fi
+
+    local ct_status
+    ct_status="$(pct status "$ctid" 2>/dev/null | awk '{print $2}' || echo "unknown")"
+
+    if [[ "$mp_changed" -eq 1 ]]; then
+      if [[ "$ct_status" == "running" ]]; then
+        echo -e "${YELLOW}  [LXC] Riavvio container $ctid per applicare il mountpoint...${NC}"
+        pct reboot "$ctid" >/dev/null 2>&1 || true
+        sleep 3
+      else
+        echo -e "${CYAN}  [LXC] Avvio container $ctid...${NC}"
+        pct start "$ctid" >/dev/null 2>&1 || true
+        sleep 2
+      fi
+      ct_status="$(pct status "$ctid" 2>/dev/null | awk '{print $2}' || echo "unknown")"
+    elif [[ "$ct_status" != "running" ]]; then
+      echo -e "${CYAN}  [LXC] Container $ctid fermo: avvio temporaneo per configurazione...${NC}"
+      pct start "$ctid" >/dev/null 2>&1 || true
+      sleep 2
+      ct_status="$(pct status "$ctid" 2>/dev/null | awk '{print $2}' || echo "unknown")"
+    fi
+
+    if [[ "$ct_status" != "running" ]]; then
+      local ip_addr webui_token
+      ip_addr="$(get_ct_ip "$ctid")"
+      webui_token="$(get_webui_token "$ctid" "$hostname")"
+      echo -e "  ${BOLD}Ciclo #${ciclo}${NC} | Pass Root: ${RED}NON APPLICATA${NC} | IP Container: ${RED}${ip_addr}${NC} | Connessione Ramdisk: ${RED}FALLITA (CT down)${NC} | Test SSH: ${RED}N/A${NC}"
+      report_rows+=("${ctid}|${hostname}|${ip_addr}|${webui_token}|DOWN|FAIL")
+      continue
+    fi
+
+    # 2. Password root uguale a quella del root Proxmox + PermitRootLogin yes + restart ssh
+    local pass_ok=0 ssh_cfg_ok=0
+    if pct exec "$ctid" -- bash -c "printf 'root:%s\n' '$host_root_hash' | chpasswd -e" >/dev/null 2>&1; then
+      pass_ok=1
+    fi
+
+    pct exec "$ctid" -- bash -c "
+      mkdir -p /root/.ssh && chmod 700 /root/.ssh
+      touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
+      grep -qxF '$pub_key_content' /root/.ssh/authorized_keys || echo '$pub_key_content' >> /root/.ssh/authorized_keys
+
+      if [ -f '$SSHD_CONFIG' ]; then
+        if grep -Eq '^[#[:space:]]*PermitRootLogin\b' '$SSHD_CONFIG'; then
+          sed -i -E 's/^[#[:space:]]*PermitRootLogin\b.*/PermitRootLogin yes/' '$SSHD_CONFIG'
+        else
+          echo 'PermitRootLogin yes' >> '$SSHD_CONFIG'
+        fi
+      fi
+
+      if command -v systemctl >/dev/null 2>&1 && systemctl list-units --type=service 2>/dev/null | grep -qE 'ssh\.service|sshd\.service'; then
+        systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || true
+      else
+        service ssh restart 2>/dev/null || service sshd restart 2>/dev/null || /etc/init.d/ssh restart 2>/dev/null || true
+      fi
+    " >/dev/null 2>&1 && ssh_cfg_ok=1
+
+    # 3. Verifica mountpoint /mnt/ramdisk dentro il container
+    local ramdisk_ok=0
+    if pct exec "$ctid" -- bash -c "grep -qE '[^[:space:]]+[[:space:]]+/mnt/ramdisk[[:space:]]' /proc/mounts" >/dev/null 2>&1; then
+      ramdisk_ok=1
+    fi
+
+    local ip_addr webui_token
+    ip_addr="$(get_ct_ip "$ctid")"
+    webui_token="$(get_webui_token "$ctid" "$hostname")"
+
+    # 4. Test SSH reale verso l'IP del container
+    local ssh_test_ok=0
+    if [[ "$ip_addr" != "N/D" && "$ssh_cfg_ok" -eq 1 ]]; then
+      if ssh -i "$ssh_key" \
+        -o BatchMode=yes \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout="$SSH_CONNECT_TIMEOUT" \
+        "root@${ip_addr}" "echo OK" >/dev/null 2>&1; then
+        ssh_test_ok=1
+      fi
+    fi
+
+    local pass_label ramdisk_label ssh_label
+    pass_label=$([[ "$pass_ok" -eq 1 ]] && echo -e "${GREEN}SINCRONIZZATA${NC}" || echo -e "${RED}ERRORE${NC}")
+    ramdisk_label=$([[ "$ramdisk_ok" -eq 1 ]] && echo -e "${GREEN}ATTIVA (/mnt/ramdisk)${NC}" || echo -e "${RED}NON MONTATA${NC}")
+    ssh_label=$([[ "$ssh_test_ok" -eq 1 ]] && echo -e "${GREEN}OK ($ip_addr)${NC}" || echo -e "${YELLOW}FAIL ($ip_addr)${NC}")
+
+    echo -e "  ${BOLD}Ciclo #${ciclo}${NC} | Pass Root: ${pass_label} | IP Container: ${CYAN}${BOLD}${ip_addr}${NC} | Connessione Ramdisk: ${ramdisk_label} | Test SSH: ${ssh_label}"
+
+    report_rows+=("${ctid}|${hostname}|${ip_addr}|${webui_token}|$([[ "$ramdisk_ok" -eq 1 ]] && echo "OK" || echo "NO")|$([[ "$ssh_test_ok" -eq 1 ]] && echo "OK" || echo "FAIL")")
+  done
+
+  # Report finale tabellare a colori
+  echo -e "\n${CYAN}====================================================================================================${NC}"
+  echo -e "${CYAN}${BOLD}                                REPORT FINALE CONTAINER LXC                                         ${NC}"
+  echo -e "${CYAN}====================================================================================================${NC}"
+  printf "${BOLD}%-6s %-22s %-18s %-34s %-10s %-6s${NC}\n" "CTID" "HOSTNAME" "IP CONTAINER" "TOKEN ACCESSO WEBUI" "RAMDISK" "SSH"
+  echo -e "${BLUE}----------------------------------------------------------------------------------------------------${NC}"
+
+  for row in "${report_rows[@]}"; do
+    IFS='|' read -r r_ctid r_host r_ip r_tok r_rd r_ssh <<< "$row"
+    local ip_col tok_col rd_col ssh_col
+    ip_col=$([[ "$r_ip" == "N/D" ]] && echo -e "${RED}${BOLD}" || echo -e "${CYAN}${BOLD}")
+    tok_col="${YELLOW}${BOLD}"
+    rd_col=$([[ "$r_rd" == "OK" ]] && echo -e "${GREEN}${BOLD}" || echo -e "${RED}${BOLD}")
+    ssh_col=$([[ "$r_ssh" == "OK" ]] && echo -e "${GREEN}${BOLD}" || echo -e "${RED}${BOLD}")
+
+    printf "%-6s %-22s ${ip_col}%-18s${NC} ${tok_col}%-34s${NC} ${rd_col}%-10s${NC} ${ssh_col}%-6s${NC}\n" \
+      "$r_ctid" "$r_host" "$r_ip" "$r_tok" "$r_rd" "$r_ssh"
+  done
+  echo -e "${CYAN}====================================================================================================${NC}"
+
+  # Ristampa finale indirizzo API / WebUI / RAMDisk Manager e token
+  local manager_base_url="http://${host_ip}:${web_port}"
+  local manager_api_url="http://${host_ip}:${web_port}/api/status"
+  local manager_auth_url="http://${host_ip}:${web_port}/?token=${web_token}#token=${web_token}"
+
+  echo -e "\n${MAGENTA}====================================================================================================${NC}"
+  echo -e "${MAGENTA}${BOLD}                      RAMDISK MANAGER — INDIRIZZI API / WEBUI E TOKEN                              ${NC}"
+  echo -e "${MAGENTA}====================================================================================================${NC}"
+  echo -e "  ${BOLD}RAMDisk Manager WebUI :${NC} ${GREEN}${BOLD}${manager_base_url}${NC}"
+  echo -e "  ${BOLD}Endpoint API Stato    :${NC} ${CYAN}${BOLD}${manager_api_url}${NC}"
+  echo -e "  ${BOLD}Token di Accesso      :${NC} ${YELLOW}${BOLD}${web_token}${NC}"
+  echo -e "  ${BOLD}URL con Token incluso :${NC} ${CYAN}${manager_auth_url}${NC}"
+  echo -e "${MAGENTA}====================================================================================================${NC}\n"
+
+  # Apertura automatica in Firefox
+  open_service_in_firefox "$manager_auth_url"
+}
+
+run_ramdisk_lxc_setup_and_report
