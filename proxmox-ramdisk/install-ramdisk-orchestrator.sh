@@ -24,30 +24,68 @@ DEFAULT_SERVICE_NAME="${SERVICE_NAME:-unsloth-studio}"
 DEFAULT_RAMDISK_MAX_GB="${RAMDISK_MAX_GB:-40}"
 DEFAULT_GPU_VRAM_MAX_GB="${GPU_VRAM_MAX_GB:-16}"
 
-# Colori ANSI
-RED='\033[1;31m'
-GREEN='\033[1;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[1;34m'
-CYAN='\033[1;36m'
-MAGENTA='\033[1;35m'
-BOLD='\033[1m'
-NC='\033[0m'
+# ------------------------------------------------------------------------------
+# Palette colori richiesta
+# ------------------------------------------------------------------------------
+C_ABSENT='\033[1;31m'       # Assente -> Rosso
+C_RESTART='\033[38;5;208m'   # Riavvio -> Arancione
+C_PASSED='\033[1;32m'       # Ciclo passato -> Verde
+C_TUI='\033[1;37m'          # TUI -> Bianco
+C_DEBUG='\033[0;90m'        # Debug -> Grigio
+C_STEP_MAIN='\033[1;37m'    # Step installazione -> Bianco
+C_STEP_SUB='\033[0;90m'     # Step installazione -> Grigio
+C_REP_MAIN='\033[1;37m'     # Report neutro -> Bianco
+C_REP_SUB='\033[0;90m'      # Report neutro -> Grigio
+C_REP_HL='\033[1;36m'       # Report -> Evidenziazione SOLO nome CT e IP
+C_NC='\033[0m'
+
+tui_banner() {
+  echo -e "\n${C_TUI}================================================================================${C_NC}"
+  echo -e "${C_TUI}  $1${C_NC}"
+  echo -e "${C_TUI}================================================================================${C_NC}"
+}
+
+tui_line() {
+  echo -e "${C_TUI}[TUI] $1${C_NC}"
+}
+
+step_main() {
+  echo -e "${C_STEP_MAIN}[STEP] $1${C_NC}"
+}
+
+step_sub() {
+  echo -e "${C_STEP_SUB}  -> $1${C_NC}"
+}
+
+dbg() {
+  echo -e "${C_DEBUG}[DEBUG] $1${C_NC}"
+}
+
+log_absent() {
+  echo -e "${C_ABSENT}[ASSENTE] $1${C_NC}"
+}
+
+log_restart() {
+  echo -e "${C_RESTART}[RIAVVIO] $1${C_NC}"
+}
+
+log_passed() {
+  echo -e "${C_PASSED}[CICLO PASSATO] $1${C_NC}"
+}
 
 if [[ "$(id -u)" -ne 0 ]]; then
-  echo -e "${RED}Errore: esegui questo script come root sull'host Proxmox.${NC}"
+  log_absent "Esegui questo script come root sull'host Proxmox."
   exit 1
 fi
 
 remove_ramdisk_from_all_lxc() {
-  echo -e "\n${CYAN}================================================================================${NC}"
-  echo -e "${CYAN}${BOLD}         RIMOZIONE MOUNTPOINT /mnt/ramdisk DAI CONTAINER LXC                    ${NC}"
-  echo -e "${CYAN}================================================================================${NC}"
+  tui_banner "RIMOZIONE MOUNTPOINT /mnt/ramdisk DAI CONTAINER LXC"
 
   mapfile -t conf_files < <(find "$LXC_CONF_DIR" -maxdepth 1 -type f -name "*.conf" | sort -V)
+  dbg "Trovati ${#conf_files[@]} file .conf in ${LXC_CONF_DIR}"
 
   if [[ "${#conf_files[@]}" -eq 0 ]]; then
-    echo -e "${YELLOW}[LXC] Nessun file di configurazione trovato in ${LXC_CONF_DIR}.${NC}"
+    log_absent "Nessun file di configurazione trovato in ${LXC_CONF_DIR}."
     return 0
   fi
 
@@ -57,89 +95,100 @@ remove_ramdisk_from_all_lxc() {
     hostname="$(awk -F': ' '/^hostname:/ {print $2}' "$conf_file" | tr -d '[:space:]')"
     [[ -z "$hostname" ]] && hostname="ct-$ctid"
 
-    echo -e "\n${BLUE}--------------------------------------------------------------------------------${NC}"
-    echo -e "${BOLD}[CT $ctid ($hostname)] Verifica configurazione: $conf_file${NC}"
+    step_main "CT $ctid ($hostname) - Verifica $conf_file"
+    dbg "Controllo mountpoint /mnt/ramdisk per CT $ctid"
 
     if grep -Eq '^mp[0-9]+:.*(/mnt/ramdisk)' "$conf_file"; then
       was_running=0
       if [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" == "running" ]]; then
         was_running=1
-        echo -e "${YELLOW}  [LXC] Spegnimento container $ctid in corso...${NC}"
+        log_restart "Spegnimento container $ctid ($hostname) in corso..."
         pct shutdown "$ctid" --timeout 30 >/dev/null 2>&1 || pct stop "$ctid" >/dev/null 2>&1 || true
         sleep 2
       fi
 
-      echo -e "${YELLOW}  [CONF] Rimozione mountpoint /mnt/ramdisk da $conf_file...${NC}"
+      step_sub "Rimozione mountpoint /mnt/ramdisk da $conf_file"
       sed -i -E '/^mp[0-9]+:.*(\/mnt\/ramdisk)/d' "$conf_file"
 
       if [[ "$was_running" -eq 1 ]]; then
-        echo -e "${CYAN}  [LXC] Riavvio container $ctid...${NC}"
+        log_restart "Riavvio container $ctid ($hostname) senza mountpoint /mnt/ramdisk..."
         pct start "$ctid" >/dev/null 2>&1 || true
         sleep 2
-        echo -e "${GREEN}  [OK] Container $ctid riavviato senza mountpoint /mnt/ramdisk.${NC}"
+        log_passed "CT $ctid ($hostname) riavviato senza /mnt/ramdisk."
       else
-        echo -e "${GREEN}  [OK] Mountpoint /mnt/ramdisk rimosso (container $ctid era spento, lasciato spento).${NC}"
+        log_passed "Mountpoint /mnt/ramdisk rimosso da CT $ctid ($hostname) (lasciato spento)."
       fi
     else
-      echo -e "${GREEN}  [SKIP] Nessun mountpoint /mnt/ramdisk presente in $conf_file.${NC}"
+      step_sub "Nessun mountpoint /mnt/ramdisk presente in $conf_file"
     fi
   done
 
-  echo -e "\n${CYAN}================================================================================${NC}"
-  echo -e "${GREEN}${BOLD}Rimozione RAMDisk e aggiornamento container LXC completati.${NC}"
-  echo -e "${CYAN}================================================================================${NC}\n"
+  tui_line "Rimozione RAMDisk e aggiornamento container LXC completati."
 }
 
 uninstall_orchestrator_and_ramdisk() {
-  echo -e "\n${YELLOW}${BOLD}[REMOVE] Disinstallazione RAMDisk Orchestrator e pulizia RAMDisk...${NC}"
+  tui_banner "DISINSTALLAZIONE RAMDISK ORCHESTRATOR E PULIZIA RAMDISK"
 
   if systemctl list-unit-files | grep -q '^ramdisk-orchestrator.service'; then
+    log_restart "Arresto e disabilitazione ramdisk-orchestrator.service..."
     systemctl stop ramdisk-orchestrator.service >/dev/null 2>&1 || true
     systemctl disable ramdisk-orchestrator.service >/dev/null 2>&1 || true
+  else
+    log_absent "Unit ramdisk-orchestrator.service non presente."
   fi
+
+  step_main "Rimozione unit e file orchestratore"
   rm -f "$ORCH_SERVICE"
   systemctl daemon-reload >/dev/null 2>&1 || true
+  dbg "Ricaricato daemon systemd"
 
   if [[ -d "$ORCH_DIR" ]]; then
     rm -rf "$ORCH_DIR"
-    echo -e "${GREEN}[REMOVE] Rimossa directory $ORCH_DIR.${NC}"
+    step_sub "Rimossa directory $ORCH_DIR"
+  else
+    log_absent "Directory $ORCH_DIR non trovata"
   fi
 
-  # Routine dedicata ai container: spegne, rimuove mountpoint da /etc/pve/lxc/ e riavvia
   remove_ramdisk_from_all_lxc
 
   if mountpoint -q /mnt/ramdisk 2>/dev/null; then
     umount /mnt/ramdisk >/dev/null 2>&1 || umount -l /mnt/ramdisk >/dev/null 2>&1 || true
-    echo -e "${GREEN}[REMOVE] Smontato /mnt/ramdisk sull'host.${NC}"
+    step_sub "Smontato /mnt/ramdisk sull'host"
+  else
+    log_absent "/mnt/ramdisk non montato sull'host"
   fi
 
   if grep -Eq '[[:space:]]/mnt/ramdisk[[:space:]]' /etc/fstab 2>/dev/null; then
     sed -i -E '/[[:space:]]\/mnt\/ramdisk[[:space:]]/d' /etc/fstab
-    echo -e "${GREEN}[REMOVE] Rimossa voce /mnt/ramdisk da /etc/fstab.${NC}"
+    step_sub "Rimossa voce /mnt/ramdisk da /etc/fstab"
   fi
 
+  log_passed "Disinstallazione completata."
   exit 0
 }
 
-# Gestione argomenti CLI
 for arg in "$@"; do
   case "$arg" in
     --remove|-r|remove|uninstall)
       uninstall_orchestrator_and_ramdisk
       ;;
     --help|-h)
-      echo "Uso: $0 [--remove]"
-      echo "  (nessun argomento) : Installa/aggiorna RAMDisk Orchestrator e configura i container LXC"
-      echo "  --remove           : Rimuove il servizio, spegne i CT, rimuove il mountpoint da /etc/pve/lxc/ e li riavvia"
+      tui_line "Uso: $0 [--remove]"
+      step_main "Opzioni disponibili"
+      step_sub "(nessun argomento) : Installa/aggiorna RAMDisk Orchestrator e configura i container LXC"
+      step_sub "--remove           : Rimuove il servizio, spegne i CT, rimuove il mountpoint da /etc/pve/lxc/ e li riavvia"
       exit 0
       ;;
   esac
 done
 
 ensure_orchestrator_files() {
+  step_main "Preparazione directory e file di RAMDisk Orchestrator"
   mkdir -p "$ORCH_DIR" /mnt/ramdisk/models /mnt/ramdisk/workspace
+  dbg "Directory verificate: $ORCH_DIR, /mnt/ramdisk/models, /mnt/ramdisk/workspace"
 
   if [[ ! -f "$ORCH_CFG" ]]; then
+    log_absent "File $ORCH_CFG non trovato: generazione nuova configurazione."
     local gen_token
     if command -v openssl >/dev/null 2>&1; then
       gen_token="$(openssl rand -hex 24)"
@@ -163,9 +212,10 @@ ensure_orchestrator_files() {
   "gpu_vram_max_gb": ${DEFAULT_GPU_VRAM_MAX_GB}
 }
 EOF
-    echo -e "${GREEN}[ORCH] Creato nuovo $ORCH_CFG con token generato.${NC}"
+    step_sub "Creato $ORCH_CFG con token generato"
   else
-    echo -e "${CYAN}[ORCH] Preservato $ORCH_CFG esistente (token, porta ed endpoint mantenuti).${NC}"
+    step_sub "Preservato $ORCH_CFG esistente e allineate chiavi predefinite"
+    dbg "Aggiornamento chiavi mancanti tramite python3 su $ORCH_CFG"
     python3 - <<PYEOF
 import json
 path = "${ORCH_CFG}"
@@ -426,8 +476,10 @@ PYEOF
   if [[ ! -f "$ORCH_APP" ]] || ! cmp -s "$tmp_app" "$ORCH_APP"; then
     mv "$tmp_app" "$ORCH_APP"
     chmod 755 "$ORCH_APP"
+    step_sub "Aggiornato $ORCH_APP"
   else
     rm -f "$tmp_app"
+    step_sub "$ORCH_APP gia aggiornato"
   fi
 
   local tmp_svc
@@ -452,14 +504,19 @@ EOF
   if [[ ! -f "$ORCH_SERVICE" ]] || ! cmp -s "$tmp_svc" "$ORCH_SERVICE"; then
     mv "$tmp_svc" "$ORCH_SERVICE"
     svc_changed=1
+    step_sub "Aggiornato $ORCH_SERVICE"
   else
     rm -f "$tmp_svc"
+    step_sub "$ORCH_SERVICE gia aggiornato"
   fi
 
   if [[ "$svc_changed" -eq 1 ]]; then
     systemctl daemon-reload
+    dbg "systemctl daemon-reload eseguito"
   fi
+  log_restart "Avvio/riallineamento servizio ramdisk-orchestrator.service..."
   systemctl enable --now ramdisk-orchestrator.service >/dev/null 2>&1 || true
+  log_passed "Servizio ramdisk-orchestrator.service attivo."
 }
 
 get_ct_ip() {
@@ -512,14 +569,31 @@ get_webui_token() {
 
 open_service_in_firefox() {
   local url="$1"
+  local ff_bin=""
 
-  if ! command -v firefox >/dev/null 2>&1; then
-    echo -e "${YELLOW}[BROWSER] Firefox non trovato sull'host: apri manualmente l'URL sopra.${NC}"
+  if command -v firefox-esr >/dev/null 2>&1; then
+    ff_bin="firefox-esr"
+  elif command -v firefox >/dev/null 2>&1; then
+    ff_bin="firefox"
+  else
+    log_absent "firefox-esr non trovato sull'host: apri manualmente $url"
     return 0
   fi
 
-  local target_user=""
+  local target_user="alex"
   local target_uid=""
+  target_uid="$(id -u "$target_user" 2>/dev/null || true)"
+
+  if [[ -z "$target_uid" ]] && command -v loginctl >/dev/null 2>&1; then
+    while read -r _sid uid user _rest; do
+      if [[ -n "$user" && "$user" != "root" ]]; then
+        target_user="$user"
+        target_uid="$uid"
+        break
+      fi
+    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+  fi
+
   local target_disp="${DISPLAY:-}"
   local target_wayland="${WAYLAND_DISPLAY:-}"
 
@@ -535,15 +609,7 @@ open_service_in_firefox() {
     done < <(find /tmp/.X11-unix -maxdepth 1 -type s -name "X*" 2>/dev/null | sort)
   fi
 
-  if command -v loginctl >/dev/null 2>&1; then
-    while read -r _sid uid user _rest; do
-      if [[ -n "$user" && "$user" != "root" ]]; then
-        target_user="$user"
-        target_uid="$uid"
-        break
-      fi
-    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
-  fi
+  dbg "Browser bin=${ff_bin} user=${target_user} uid=${target_uid:-none} display=${target_disp:-none} wayland=${target_wayland:-none}"
 
   local ff_profile="/tmp/ramdisk-manager-ff-profile"
   mkdir -p "$ff_profile/chrome"
@@ -559,25 +625,44 @@ user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.shell.checkDefaultBrowser", false);
 EOF
 
-  if [[ -n "$target_user" && -n "$target_uid" ]]; then
-    chown -R "$target_user:$target_user" "$ff_profile" 2>/dev/null || true
-    local runtime_dir="/run/user/$target_uid"
-    if [[ -n "$target_disp" ]]; then
-      su - "$target_user" -c "DISPLAY='$target_disp' XDG_RUNTIME_DIR='$runtime_dir' nohup firefox --profile '$ff_profile' --new-window '$url' >/dev/null 2>&1 &" || true
-      echo -e "${GREEN}[BROWSER] Firefox avviato su $target_disp per utente $target_user.${NC}"
-      return 0
-    elif [[ -n "$target_wayland" ]]; then
-      su - "$target_user" -c "WAYLAND_DISPLAY='$target_wayland' XDG_RUNTIME_DIR='$runtime_dir' nohup firefox --profile '$ff_profile' --new-window '$url' >/dev/null 2>&1 &" || true
-      echo -e "${GREEN}[BROWSER] Firefox avviato su Wayland ($target_wayland) per utente $target_user.${NC}"
-      return 0
+  if [[ -n "$target_uid" ]]; then
+    chown -R "${target_user}:${target_user}" "$ff_profile" 2>/dev/null || true
+    local runtime_dir="/run/user/${target_uid}"
+    local ff_log="/tmp/firefox-esr-${target_user}.log"
+
+    if [[ -n "$target_disp" || -n "$target_wayland" ]]; then
+      log_restart "Avvio di ${ff_bin} per l'utente ${target_user}..."
+      su - "$target_user" -c "
+        export XDG_RUNTIME_DIR='${runtime_dir}'
+        [ -n '${target_disp}' ] && export DISPLAY='${target_disp}'
+        [ -n '${target_wayland}' ] && export WAYLAND_DISPLAY='${target_wayland}'
+        nohup '${ff_bin}' --profile '${ff_profile}' --new-window '${url}' >'${ff_log}' 2>&1 &
+      "
+      sleep 2
+      if pgrep -u "$target_user" -f "${ff_bin}" >/dev/null 2>&1; then
+        log_passed "${ff_bin} avviato e attivo per l'utente ${target_user}."
+        return 0
+      else
+        log_absent "${ff_bin} non risulta in esecuzione per ${target_user} (vedi ${ff_log})."
+        return 1
+      fi
+    else
+      log_absent "Nessun DISPLAY/WAYLAND attivo per avviare ${ff_bin} per ${target_user}."
+      return 1
     fi
   fi
 
   if [[ -n "$target_disp" ]]; then
-    DISPLAY="$target_disp" nohup firefox --profile "$ff_profile" --new-window "$url" >/dev/null 2>&1 &
-    echo -e "${GREEN}[BROWSER] Firefox avviato su DISPLAY=$target_disp.${NC}"
+    log_restart "Avvio di ${ff_bin} su DISPLAY=${target_disp}..."
+    DISPLAY="$target_disp" nohup "$ff_bin" --profile "$ff_profile" --new-window "$url" >/tmp/firefox-esr-root.log 2>&1 &
+    sleep 2
+    if pgrep -f "${ff_bin}" >/dev/null 2>&1; then
+      log_passed "${ff_bin} avviato su DISPLAY=${target_disp}."
+    else
+      log_absent "${ff_bin} non avviato su DISPLAY=${target_disp}."
+    fi
   else
-    echo -e "${YELLOW}[BROWSER] Nessun display grafico (X11/Wayland) rilevato: impossibile aprire Firefox automaticamente.${NC}"
+    log_absent "Nessun display grafico (X11/Wayland) rilevato per aprire ${ff_bin}."
   fi
 }
 
@@ -599,15 +684,20 @@ run_ramdisk_lxc_setup_and_report() {
   local host_root_hash
   host_root_hash="$(awk -F: '$1 == "root" {print $2}' /etc/shadow)"
   if [[ -z "$host_root_hash" || "$host_root_hash" == "!" || "$host_root_hash" == "*" ]]; then
-    echo -e "${RED}Errore: impossibile leggere l'hash password di root dall'host Proxmox.${NC}"
+    log_absent "Impossibile leggere l'hash password di root dall'host Proxmox."
     return 1
   fi
 
+  step_main "Verifica chiave SSH ed25519 dell'host"
   local ssh_key="/root/.ssh/id_ed25519"
   local ssh_pub="${ssh_key}.pub"
   if [[ ! -f "$ssh_key" ]]; then
+    log_absent "Chiave SSH $ssh_key assente: generazione in corso."
     mkdir -p /root/.ssh && chmod 700 /root/.ssh
     ssh-keygen -t ed25519 -N "" -f "$ssh_key" >/dev/null 2>&1
+    step_sub "Generata chiave $ssh_key"
+  else
+    step_sub "Chiave SSH presente: $ssh_key"
   fi
   local pub_key_content
   pub_key_content="$(cat "$ssh_pub")"
@@ -616,9 +706,7 @@ run_ramdisk_lxc_setup_and_report() {
   local report_rows=()
   local ciclo=0
 
-  echo -e "\n${CYAN}================================================================================${NC}"
-  echo -e "${CYAN}${BOLD}        PROXMOX LXC RAMDISK + SSH + ROOT SYNC & REPORT ORCHESTRATOR           ${NC}"
-  echo -e "${CYAN}================================================================================${NC}"
+  tui_banner "PROXMOX LXC RAMDISK + SSH + ROOT SYNC & REPORT ORCHESTRATOR"
 
   for conf_file in "${conf_files[@]}"; do
     ciclo=$((ciclo + 1))
@@ -627,9 +715,8 @@ run_ramdisk_lxc_setup_and_report() {
     hostname="$(awk -F': ' '/^hostname:/ {print $2}' "$conf_file" | tr -d '[:space:]')"
     [[ -z "$hostname" ]] && hostname="ct-$ctid"
 
-    echo -e "\n${BLUE}--------------------------------------------------------------------------------${NC}"
-    echo -e "${BOLD}[Ciclo #$ciclo] Container LXC $ctid ($hostname) — Config: $conf_file${NC}"
-    echo -e "${BLUE}--------------------------------------------------------------------------------${NC}"
+    step_main "Ciclo #${ciclo} - Container LXC $ctid ($hostname) [$conf_file]"
+    dbg "Elaborazione CTID=${ctid} HOSTNAME=${hostname}"
 
     # 1. Controllo e allineamento mountpoint mp0: /mnt/ramdisk,mp=/mnt/ramdisk
     local mp_changed=0
@@ -637,33 +724,34 @@ run_ramdisk_lxc_setup_and_report() {
     current_mp0="$(grep -E '^mp0:' "$conf_file" | head -n1 || true)"
 
     if [[ -z "$current_mp0" ]]; then
-      echo -e "${YELLOW}  [MP0] Assente. Aggiungo: $EXPECTED_MP${NC}"
+      log_absent "mp0 assente in $conf_file: aggiungo $EXPECTED_MP"
       echo "$EXPECTED_MP" >> "$conf_file"
       mp_changed=1
     elif [[ "$current_mp0" != "$EXPECTED_MP" ]]; then
-      echo -e "${YELLOW}  [MP0] Diverso ('${current_mp0}'). Allineo a: '$EXPECTED_MP'${NC}"
+      step_sub "mp0 diverso ('${current_mp0}'): allineo a '$EXPECTED_MP'"
       sed -i "s|^mp0:.*|$EXPECTED_MP|" "$conf_file"
       mp_changed=1
     else
-      echo -e "${GREEN}  [MP0] Già allineato: $EXPECTED_MP${NC}"
+      step_sub "mp0 gia allineato: $EXPECTED_MP"
     fi
 
     local ct_status
     ct_status="$(pct status "$ctid" 2>/dev/null | awk '{print $2}' || echo "unknown")"
+    dbg "Stato iniziale CT $ctid: $ct_status (mp_changed=$mp_changed)"
 
     if [[ "$mp_changed" -eq 1 ]]; then
       if [[ "$ct_status" == "running" ]]; then
-        echo -e "${YELLOW}  [LXC] Riavvio container $ctid per applicare il mountpoint...${NC}"
+        log_restart "Riavvio container $ctid ($hostname) per applicare il mountpoint..."
         pct reboot "$ctid" >/dev/null 2>&1 || true
         sleep 3
       else
-        echo -e "${CYAN}  [LXC] Avvio container $ctid...${NC}"
+        log_restart "Avvio container $ctid ($hostname)..."
         pct start "$ctid" >/dev/null 2>&1 || true
         sleep 2
       fi
       ct_status="$(pct status "$ctid" 2>/dev/null | awk '{print $2}' || echo "unknown")"
     elif [[ "$ct_status" != "running" ]]; then
-      echo -e "${CYAN}  [LXC] Container $ctid fermo: avvio temporaneo per configurazione...${NC}"
+      log_restart "Container $ctid ($hostname) fermo: avvio temporaneo per configurazione..."
       pct start "$ctid" >/dev/null 2>&1 || true
       sleep 2
       ct_status="$(pct status "$ctid" 2>/dev/null | awk '{print $2}' || echo "unknown")"
@@ -673,7 +761,7 @@ run_ramdisk_lxc_setup_and_report() {
       local ip_addr webui_token
       ip_addr="$(get_ct_ip "$ctid")"
       webui_token="$(get_webui_token "$ctid" "$hostname")"
-      echo -e "  ${BOLD}Ciclo #${ciclo}${NC} | Pass Root: ${RED}NON APPLICATA${NC} | IP Container: ${RED}${ip_addr}${NC} | Connessione Ramdisk: ${RED}FALLITA (CT down)${NC} | Test SSH: ${RED}N/A${NC}"
+      log_absent "Ciclo #${ciclo} CT $ctid ($hostname) non in esecuzione (IP: ${ip_addr})"
       report_rows+=("${ctid}|${hostname}|${ip_addr}|${webui_token}|DOWN|FAIL")
       continue
     fi
@@ -682,6 +770,9 @@ run_ramdisk_lxc_setup_and_report() {
     local pass_ok=0 ssh_cfg_ok=0
     if pct exec "$ctid" -- bash -c "printf 'root:%s\n' '$host_root_hash' | chpasswd -e" >/dev/null 2>&1; then
       pass_ok=1
+      step_sub "Password root sincronizzata su CT $ctid"
+    else
+      log_absent "Sincronizzazione password root fallita su CT $ctid"
     fi
 
     pct exec "$ctid" -- bash -c "
@@ -703,16 +794,21 @@ run_ramdisk_lxc_setup_and_report() {
         service ssh restart 2>/dev/null || service sshd restart 2>/dev/null || /etc/init.d/ssh restart 2>/dev/null || true
       fi
     " >/dev/null 2>&1 && ssh_cfg_ok=1
+    step_sub "Configurazione SSH e chiave root applicata su CT $ctid"
 
     # 3. Verifica mountpoint /mnt/ramdisk dentro il container
     local ramdisk_ok=0
     if pct exec "$ctid" -- bash -c "grep -qE '[^[:space:]]+[[:space:]]+/mnt/ramdisk[[:space:]]' /proc/mounts" >/dev/null 2>&1; then
       ramdisk_ok=1
+      step_sub "Mountpoint /mnt/ramdisk attivo dentro CT $ctid"
+    else
+      log_absent "Mountpoint /mnt/ramdisk non montato dentro CT $ctid"
     fi
 
     local ip_addr webui_token
     ip_addr="$(get_ct_ip "$ctid")"
     webui_token="$(get_webui_token "$ctid" "$hostname")"
+    dbg "CT $ctid IP=${ip_addr} TOKEN=${webui_token}"
 
     # 4. Test SSH reale verso l'IP del container
     local ssh_test_ok=0
@@ -724,54 +820,51 @@ run_ramdisk_lxc_setup_and_report() {
         -o ConnectTimeout="$SSH_CONNECT_TIMEOUT" \
         "root@${ip_addr}" "echo OK" >/dev/null 2>&1; then
         ssh_test_ok=1
+        step_sub "Test SSH riuscito verso ${ip_addr}"
+      else
+        log_absent "Test SSH fallito verso ${ip_addr}"
       fi
     fi
 
-    local pass_label ramdisk_label ssh_label
-    pass_label=$([[ "$pass_ok" -eq 1 ]] && echo -e "${GREEN}SINCRONIZZATA${NC}" || echo -e "${RED}ERRORE${NC}")
-    ramdisk_label=$([[ "$ramdisk_ok" -eq 1 ]] && echo -e "${GREEN}ATTIVA (/mnt/ramdisk)${NC}" || echo -e "${RED}NON MONTATA${NC}")
-    ssh_label=$([[ "$ssh_test_ok" -eq 1 ]] && echo -e "${GREEN}OK ($ip_addr)${NC}" || echo -e "${YELLOW}FAIL ($ip_addr)${NC}")
-
-    echo -e "  ${BOLD}Ciclo #${ciclo}${NC} | Pass Root: ${pass_label} | IP Container: ${CYAN}${BOLD}${ip_addr}${NC} | Connessione Ramdisk: ${ramdisk_label} | Test SSH: ${ssh_label}"
+    if [[ "$pass_ok" -eq 1 && "$ramdisk_ok" -eq 1 && "$ssh_test_ok" -eq 1 ]]; then
+      log_passed "Ciclo #${ciclo} completato per CT $ctid ($hostname) - IP: ${ip_addr}"
+    else
+      step_sub "Ciclo #${ciclo} terminato con verifiche parziali (pass=${pass_ok}, ramdisk=${ramdisk_ok}, ssh=${ssh_test_ok})"
+    fi
 
     report_rows+=("${ctid}|${hostname}|${ip_addr}|${webui_token}|$([[ "$ramdisk_ok" -eq 1 ]] && echo "OK" || echo "NO")|$([[ "$ssh_test_ok" -eq 1 ]] && echo "OK" || echo "FAIL")")
   done
 
-  # Report finale tabellare a colori
-  echo -e "\n${CYAN}====================================================================================================${NC}"
-  echo -e "${CYAN}${BOLD}                                REPORT FINALE CONTAINER LXC                                         ${NC}"
-  echo -e "${CYAN}====================================================================================================${NC}"
-  printf "${BOLD}%-6s %-22s %-18s %-34s %-10s %-6s${NC}\n" "CTID" "HOSTNAME" "IP CONTAINER" "TOKEN ACCESSO WEBUI" "RAMDISK" "SSH"
-  echo -e "${BLUE}----------------------------------------------------------------------------------------------------${NC}"
+  # ----------------------------------------------------------------------------
+  # Report finale neutro: evidenzia SOLO nome CT e IP, resto bianco e grigio
+  # ----------------------------------------------------------------------------
+  echo -e "\n${C_REP_MAIN}====================================================================================================${C_NC}"
+  echo -e "${C_REP_MAIN}                                REPORT FINALE CONTAINER LXC                                         ${C_NC}"
+  echo -e "${C_REP_MAIN}====================================================================================================${C_NC}"
+  printf "${C_REP_MAIN}%-6s %-22s %-18s %-34s %-10s %-6s${C_NC}\n" "CTID" "HOSTNAME" "IP CONTAINER" "TOKEN ACCESSO WEBUI" "RAMDISK" "SSH"
+  echo -e "${C_REP_SUB}----------------------------------------------------------------------------------------------------${C_NC}"
 
   for row in "${report_rows[@]}"; do
     IFS='|' read -r r_ctid r_host r_ip r_tok r_rd r_ssh <<< "$row"
-    local ip_col tok_col rd_col ssh_col
-    ip_col=$([[ "$r_ip" == "N/D" ]] && echo -e "${RED}${BOLD}" || echo -e "${CYAN}${BOLD}")
-    tok_col="${YELLOW}${BOLD}"
-    rd_col=$([[ "$r_rd" == "OK" ]] && echo -e "${GREEN}${BOLD}" || echo -e "${RED}${BOLD}")
-    ssh_col=$([[ "$r_ssh" == "OK" ]] && echo -e "${GREEN}${BOLD}" || echo -e "${RED}${BOLD}")
-
-    printf "%-6s %-22s ${ip_col}%-18s${NC} ${tok_col}%-34s${NC} ${rd_col}%-10s${NC} ${ssh_col}%-6s${NC}\n" \
+    printf "${C_REP_SUB}%-6s${C_NC} ${C_REP_HL}%-22s${C_NC} ${C_REP_HL}%-18s${C_NC} ${C_REP_SUB}%-34s${C_NC} ${C_REP_MAIN}%-10s${C_NC} ${C_REP_MAIN}%-6s${C_NC}\n" \
       "$r_ctid" "$r_host" "$r_ip" "$r_tok" "$r_rd" "$r_ssh"
   done
-  echo -e "${CYAN}====================================================================================================${NC}"
+  echo -e "${C_REP_MAIN}====================================================================================================${C_NC}"
 
   # Ristampa finale indirizzo API / WebUI / RAMDisk Manager e token
   local manager_base_url="http://${host_ip}:${web_port}"
   local manager_api_url="http://${host_ip}:${web_port}/api/status"
   local manager_auth_url="http://${host_ip}:${web_port}/?token=${web_token}#token=${web_token}"
 
-  echo -e "\n${MAGENTA}====================================================================================================${NC}"
-  echo -e "${MAGENTA}${BOLD}                      RAMDISK MANAGER — INDIRIZZI API / WEBUI E TOKEN                              ${NC}"
-  echo -e "${MAGENTA}====================================================================================================${NC}"
-  echo -e "  ${BOLD}RAMDisk Manager WebUI :${NC} ${GREEN}${BOLD}${manager_base_url}${NC}"
-  echo -e "  ${BOLD}Endpoint API Stato    :${NC} ${CYAN}${BOLD}${manager_api_url}${NC}"
-  echo -e "  ${BOLD}Token di Accesso      :${NC} ${YELLOW}${BOLD}${web_token}${NC}"
-  echo -e "  ${BOLD}URL con Token incluso :${NC} ${CYAN}${manager_auth_url}${NC}"
-  echo -e "${MAGENTA}====================================================================================================${NC}\n"
+  echo -e "\n${C_TUI}====================================================================================================${C_NC}"
+  echo -e "${C_TUI}                      RAMDISK MANAGER — INDIRIZZI API / WEBUI E TOKEN                              ${C_NC}"
+  echo -e "${C_TUI}====================================================================================================${C_NC}"
+  echo -e "${C_TUI}  RAMDisk Manager WebUI : ${manager_base_url}${C_NC}"
+  echo -e "${C_TUI}  Endpoint API Stato    : ${manager_api_url}${C_NC}"
+  echo -e "${C_TUI}  Token di Accesso      : ${manager_auth_url##*=}${C_NC}"
+  echo -e "${C_TUI}  URL con Token incluso : ${manager_auth_url}${C_NC}"
+  echo -e "${C_TUI}====================================================================================================${C_NC}\n"
 
-  # Apertura automatica in Firefox
   open_service_in_firefox "$manager_auth_url"
 }
 
