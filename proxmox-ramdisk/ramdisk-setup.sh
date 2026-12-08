@@ -438,39 +438,100 @@ def run_cmd(cmd):
     return subprocess.run(cmd, text=True, capture_output=True)
 
 
-def get_dir_size_gb(path_str):
-    p = Path(path_str)
-    if not p.exists():
-        return 0.0
-    if p.is_file():
+def _detect_ct_rootfs(path_obj: Path):
+    parts = path_obj.parts
+    for i, part in enumerate(parts):
+        if part.startswith("subvol-") and part.endswith("-disk-0"):
+            return Path(*parts[: i + 1])
+        if i >= 2 and parts[i - 2] == "lxc" and part == "rootfs":
+            return Path(*parts[: i + 1])
+    return None
+
+
+def _resolve_target_stat(fp: Path, ct_rootfs=None):
+    try:
+        return os.stat(fp, follow_symlinks=True)
+    except OSError:
+        pass
+    if os.path.islink(fp):
         try:
-            st = os.stat(p, follow_symlinks=True)
-            return round(st.st_size / (1024 ** 3), 2)
+            raw_link = os.readlink(fp)
+            if raw_link.startswith("/"):
+                roots = []
+                if ct_rootfs is not None:
+                    roots.append(ct_rootfs)
+                inferred = _detect_ct_rootfs(fp)
+                if inferred is not None and inferred not in roots:
+                    roots.append(inferred)
+                for root_base in roots:
+                    candidate = root_base / raw_link.lstrip("/")
+                    if candidate.exists():
+                        return os.stat(candidate, follow_symlinks=True)
         except OSError:
-            return 0.0
+            pass
+    return None
+
+
+def get_dir_size_bytes(path_str, ct_rootfs=None):
+    p = Path(path_str)
+    if not p.exists() and not os.path.islink(p):
+        return 0
+    if ct_rootfs is None:
+        ct_rootfs = _detect_ct_rootfs(p)
+
+    st_root = _resolve_target_stat(p, ct_rootfs=ct_rootfs)
+    if st_root is not None and not os.path.isdir(p):
+        return st_root.st_size
+
     seen_inodes = set()
+    visited_dirs = set()
     total_bytes = 0
-    for root, _, files in os.walk(p, followlinks=False):
-        for name in files:
-            fp = Path(root) / name
-            try:
-                st = os.stat(fp, follow_symlinks=True)
+
+    def _walk(curr_dir: Path):
+        nonlocal total_bytes
+        try:
+            real_dir = os.path.realpath(curr_dir)
+            if real_dir in visited_dirs:
+                return
+            visited_dirs.add(real_dir)
+        except OSError:
+            return
+
+        try:
+            entries = list(os.scandir(curr_dir))
+        except OSError:
+            return
+
+        for entry in entries:
+            ep = Path(entry.path)
+            st = _resolve_target_stat(ep, ct_rootfs=ct_rootfs)
+            if st is None:
+                continue
+            import stat as stat_mod
+            if stat_mod.S_ISDIR(st.st_mode):
+                _walk(ep)
+            elif stat_mod.S_ISREG(st.st_mode):
                 key = (st.st_dev, st.st_ino)
                 if st.st_ino != 0 and key in seen_inodes:
                     continue
                 if st.st_ino != 0:
                     seen_inodes.add(key)
                 total_bytes += st.st_size
-            except OSError:
-                continue
-    return round(total_bytes / (1024 ** 3), 2)
+
+    _walk(p)
+    return total_bytes
+
+
+def get_dir_size_gb(path_str, ct_rootfs=None):
+    b = get_dir_size_bytes(path_str, ct_rootfs=ct_rootfs)
+    return round(b / (1024 ** 3), 4)
 
 
 def get_ramdisk_stats(cfg):
     rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
     max_gb = float(cfg.get("ramdisk_max_gb", 40))
     gpu_max_gb = float(cfg.get("gpu_vram_max_gb", 16))
-    used_gb = get_dir_size_gb(rd_dir)
+    used_gb = round(get_dir_size_bytes(rd_dir) / (1024 ** 3), 2)
     try:
         st = os.statvfs("/mnt/ramdisk")
         total_fs_gb = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 2)
@@ -545,15 +606,17 @@ def _merge_or_add_model(models_map, candidate):
         return
 
     ex = models_map[existing_key]
-    if candidate.get("size_gb", 0.0) > ex.get("size_gb", 0.0):
+    if candidate.get("size_bytes", 0) > ex.get("size_bytes", 0):
+        ex["size_bytes"] = candidate["size_bytes"]
         ex["size_gb"] = candidate["size_gb"]
-        ex["vram_est_gb"] = max(2.0, round(ex["size_gb"] * 1.15, 2))
+        ex["vram_est_gb"] = max(0.5, round(ex["size_gb"] * 1.15, 2))
     if source_rank.get(candidate.get("source"), 0) > source_rank.get(ex.get("source"), 0):
         ex["source"] = candidate["source"]
         if candidate.get("cache_dir"):
             ex["cache_dir"] = candidate["cache_dir"]
     if len(mid) > len(existing_key) and "/" in mid:
         models_map.pop(existing_key)
+        candidate["size_bytes"] = ex.get("size_bytes", 0)
         candidate["size_gb"] = ex["size_gb"]
         candidate["vram_est_gb"] = ex["vram_est_gb"]
         candidate["quant"] = detect_quant(mid)
@@ -561,50 +624,62 @@ def _merge_or_add_model(models_map, candidate):
         models_map[mid] = candidate
 
 
-def _scan_cache_dir(cache_path, source_label):
+def _scan_cache_dir(cache_path, source_label, ct_rootfs=None):
     found = []
     if not cache_path:
         return found
     p = Path(cache_path)
     if not p.exists():
         return found
-    for root, dirs, _ in os.walk(p, followlinks=False):
+    if ct_rootfs is None:
+        ct_rootfs = _detect_ct_rootfs(p)
+    for root, dirs, _ in os.walk(p, followlinks=True):
         for dname in sorted(dirs):
             if dname.startswith("models--"):
                 entry = Path(root) / dname
                 mid = dname[len("models--"):].replace("--", "/")
                 role = classify_model(mid)
-                sz = get_dir_size_gb(str(entry))
+                sz_b = get_dir_size_bytes(str(entry), ct_rootfs=ct_rootfs)
+                sz = round(sz_b / (1024 ** 3), 4)
                 found.append({
                     "id": mid,
+                    "size_bytes": sz_b,
                     "size_gb": sz,
-                    "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
+                    "vram_est_gb": max(0.5, round(sz * 1.15, 2)),
                     "role": role,
                     "role_folder": role_folder_for(role),
                     "source": source_label,
                     "cache_dir": str(entry),
                 })
+        dirs[:] = [d for d in dirs if not d.startswith("models--")]
     return found
 
 
-def _scan_host_loose_models(cache_path, source_label):
+def _scan_host_loose_models(cache_path, source_label, ct_rootfs=None):
     found = []
     if not cache_path:
         return found
     p = Path(cache_path)
     if not p.exists():
         return found
-    for root, _, files in os.walk(p, followlinks=False):
+    if ct_rootfs is None:
+        ct_rootfs = _detect_ct_rootfs(p)
+    for root, dirs, files in os.walk(p, followlinks=True):
+        if Path(root).name.startswith("models--"):
+            dirs[:] = []
+            continue
         for fname in sorted(files):
             if fname.lower().endswith((".gguf", ".safetensors")):
                 fp = Path(root) / fname
                 mid = fp.stem
-                sz = get_dir_size_gb(str(fp))
+                sz_b = get_dir_size_bytes(str(fp), ct_rootfs=ct_rootfs)
+                sz = round(sz_b / (1024 ** 3), 4)
                 role = classify_model(mid)
                 found.append({
                     "id": mid,
+                    "size_bytes": sz_b,
                     "size_gb": sz,
-                    "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
+                    "vram_est_gb": max(0.5, round(sz * 1.15, 2)),
                     "role": role,
                     "role_folder": role_folder_for(role),
                     "source": source_label,
@@ -626,7 +701,7 @@ def _find_model_sources_in_ct(u):
       /models
     do
       if [ -d "$base" ]; then
-        find "$base" -maxdepth 4 \( -type d -name "models--*" -o -type f \( -iname "*.gguf" -o -iname "*.safetensors" \) \) 2>/dev/null | while read -r item; do
+        find -L "$base" -maxdepth 4 \( -type d -name "models--*" -o -type f \( -iname "*.gguf" -o -iname "*.safetensors" \) \) 2>/dev/null | while read -r item; do
           sz=$(du -sbL "$item" 2>/dev/null | awk '{print $1}')
           [ -z "$sz" ] && sz=0
           printf "%s\t%s\n" "$item" "$sz"
@@ -644,8 +719,10 @@ def _find_model_sources_in_ct(u):
             continue
         full_path, raw_sz = line.split("\t", 1)
         try:
-            sz_gb = round(int(raw_sz) / (1024 ** 3), 2)
+            sz_b = int(raw_sz)
+            sz_gb = round(sz_b / (1024 ** 3), 4)
         except ValueError:
+            sz_b = 0
             sz_gb = 0.0
         p_obj = Path(full_path)
         dname = p_obj.name
@@ -653,9 +730,10 @@ def _find_model_sources_in_ct(u):
             mid = dname[len("models--"):].replace("--", "/")
         else:
             mid = p_obj.stem if p_obj.is_file() else dname
-        if mid not in found or sz_gb > found[mid]["size_gb"]:
+        if mid not in found or sz_b > found[mid]["size_bytes"]:
             found[mid] = {
                 "path": full_path,
+                "size_bytes": sz_b,
                 "size_gb": sz_gb,
             }
     return found
@@ -666,24 +744,29 @@ def discover_models(cfg):
     u = cfg["unsloth"]
     rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
     host_dir = u.get("hf_cache_host_path", "")
+    ctid = str(u.get("ctid", "107"))
+    default_rootfs = Path(f"/rpool/data/subvol-{ctid}-disk-0")
+    ct_rootfs = default_rootfs if default_rootfs.exists() else _detect_ct_rootfs(Path(host_dir))
 
-    for item in _scan_cache_dir(rd_dir, "ramdisk"):
+    for item in _scan_cache_dir(rd_dir, "ramdisk", ct_rootfs=ct_rootfs):
         _merge_or_add_model(models_map, item)
-    for item in _scan_host_loose_models(rd_dir, "ramdisk"):
+    for item in _scan_host_loose_models(rd_dir, "ramdisk", ct_rootfs=ct_rootfs):
         _merge_or_add_model(models_map, item)
 
-    for item in _scan_cache_dir(host_dir, "host_cache"):
+    for item in _scan_cache_dir(host_dir, "host_cache", ct_rootfs=ct_rootfs):
         _merge_or_add_model(models_map, item)
-    for item in _scan_host_loose_models(host_dir, "host_cache"):
+    for item in _scan_host_loose_models(host_dir, "host_cache", ct_rootfs=ct_rootfs):
         _merge_or_add_model(models_map, item)
 
     for mid, meta in _find_model_sources_in_ct(u).items():
         role = classify_model(mid)
+        sz_b = meta.get("size_bytes", 0)
         sz = meta.get("size_gb", 0.0)
         _merge_or_add_model(models_map, {
             "id": mid,
+            "size_bytes": sz_b,
             "size_gb": sz,
-            "vram_est_gb": max(2.0, round(sz * 1.15, 2)) if sz > 0 else 4.0,
+            "vram_est_gb": max(0.5, round(sz * 1.15, 2)) if sz > 0 else 4.0,
             "role": role,
             "role_folder": role_folder_for(role),
             "source": "ct_cache",
@@ -704,6 +787,7 @@ def discover_models(cfg):
                         role = classify_model(mid)
                         _merge_or_add_model(models_map, {
                             "id": mid,
+                            "size_bytes": 0,
                             "size_gb": 0.0,
                             "vram_est_gb": 4.0,
                             "role": role,
@@ -845,7 +929,7 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
         src_host = host_cache / safe_name if str(host_cache) else None
         if src_host and src_host.exists():
             try:
-                shutil.copytree(src_host, dst, symlinks=True)
+                shutil.copytree(src_host, dst, symlinks=False)
                 target_destinations.add(str(dst.resolve()))
                 copied.append(mid)
                 logs.append(f"Copiato da host in {dst}: {mid}")
@@ -972,7 +1056,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .model-meta { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
     .tag { font-size: 10px; padding: 2px 6px; border-radius: 3px; background: #0f172a; border: 1px solid #334155; color: #94a3b8; }
     .tag.rd { border-color: #0284c7; color: #7dd3fc; }
-    .size-val { color: #cbd5e1; font-weight: 700; min-width: 58px; text-align: right; }
+    .size-val { color: #cbd5e1; font-weight: 700; min-width: 68px; text-align: right; }
+    .size-val.zero { color: #64748b; }
     .grid-cfg { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; align-items: end; }
     .sub-title { font-size: 12px; color: #38bdf8; margin: 14px 0 8px 0; font-weight: 700; }
     label { font-size: 11px; color: #cbd5e1; display: flex; flex-direction: column; gap: 4px; }
@@ -1121,6 +1206,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       box.scrollTop = box.scrollHeight;
     }
 
+    function formatSize(m) {
+      const bytes = Number(m.size_bytes || 0);
+      const gb = Number(m.size_gb || 0);
+      if (bytes > 0 && bytes < 1024 ** 3) {
+        const mb = bytes / (1024 ** 2);
+        return (mb >= 10 ? mb.toFixed(1) : mb.toFixed(2)) + " MB";
+      }
+      if (gb > 0 && gb < 1) {
+        const mb = gb * 1024;
+        return (mb >= 10 ? mb.toFixed(1) : mb.toFixed(2)) + " MB";
+      }
+      return gb.toFixed(2) + " GB";
+    }
+
     async function apiRequest(url, options = {}) {
       const tok = getToken();
       const headers = Object.assign({}, options.headers || {});
@@ -1210,6 +1309,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const spanName = document.createElement("span");
         spanName.className = "model-name";
         spanName.textContent = m.id;
+        if (m.cache_dir) spanName.title = m.cache_dir;
         left.appendChild(spanName);
 
         const right = document.createElement("div");
@@ -1221,8 +1321,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         right.appendChild(srcTag);
 
         const szSpan = document.createElement("span");
-        szSpan.className = "size-val";
-        szSpan.textContent = (Number(m.size_gb || 0)).toFixed(2) + " GB";
+        const isZero = Number(m.size_bytes || 0) === 0 && Number(m.size_gb || 0) === 0;
+        szSpan.className = isZero ? "size-val zero" : "size-val";
+        szSpan.textContent = formatSize(m);
         right.appendChild(szSpan);
 
         item.appendChild(left);
