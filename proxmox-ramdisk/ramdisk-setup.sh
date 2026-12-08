@@ -290,6 +290,7 @@ PYEOF
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -304,17 +305,17 @@ CONFIG_PATH = Path("/opt/ramdisk-orchestrator/config.json")
 ROLE_META = {
     "Coding": {
         "title": "1. Coding",
-        "description": "Modelli orientati a generazione/refactoring codice, debug, patch e test su repository del CT 106 (Projects).",
+        "description": "Generazione codice, patch, test e debug sui progetti del CT 106 (Projects).",
         "folder": "/mnt/ramdisk/models/coding",
     },
     "System Architect & Ragionamento": {
         "title": "2. System Architect & Ragionamento",
-        "description": "Modelli per pianificazione architetturale, analisi multi-step, sintesi tecnica e orchestrazione flussi.",
+        "description": "Pianificazione architetturale, analisi multi-step e coordinamento flussi/agenti.",
         "folder": "/mnt/ramdisk/models/architect",
     },
     "Embedding & Fast Triage": {
         "title": "3. Embedding & Fast Triage",
-        "description": "Modelli leggeri/veloci per embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e instradamento rapido.",
+        "description": "Embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e routing veloce.",
         "folder": "/mnt/ramdisk/models/embedding-triage",
     },
 }
@@ -344,17 +345,6 @@ def load_config():
     u.setdefault("ssh_host", "")
     u.setdefault("ssh_port", 22)
     u.setdefault("ssh_password", "")
-    h = cfg.setdefault("hermes", {})
-    h.setdefault("transport", "pct")
-    h.setdefault("ctid", "105")
-    h.setdefault("endpoint_url", "http://192.168.1.217:8888/v1")
-    h.setdefault("api_token", "")
-    h.setdefault("config_path_in_ct", "/opt/hermes/config.env")
-    h.setdefault("service_name", "hermes")
-    h.setdefault("ssh_user", "root")
-    h.setdefault("ssh_host", "")
-    h.setdefault("ssh_port", 22)
-    h.setdefault("ssh_password", "")
     return cfg
 
 
@@ -371,6 +361,12 @@ def get_dir_size_gb(path_str):
     p = Path(path_str)
     if not p.exists():
         return 0.0
+    if p.is_file():
+        try:
+            st = os.stat(p, follow_symlinks=True)
+            return round(st.st_size / (1024 ** 3), 2)
+        except OSError:
+            return 0.0
     seen_inodes = set()
     total_bytes = 0
     for root, _, files in os.walk(p, followlinks=False):
@@ -420,13 +416,69 @@ def classify_model(model_id):
     return "System Architect & Ragionamento"
 
 
+def detect_quant(model_id):
+    m = re.search(r"(iq[1-4]_[a-z0-9_]+|q[2-8]_[a-z0-9_]+|ud-[a-z0-9_]+|fp16|fp8|bf16|int8)", model_id.lower())
+    return m.group(1).upper() if m else "STD"
+
+
+def detect_kind(model_id, cache_dir=""):
+    low = f"{model_id} {cache_dir}".lower()
+    if any(k in low for k in ["embed", "bge", "e5", "nomic", "minilm"]):
+        return "embedding"
+    if any(k in low for k in ["mmproj", "vision", "ocr", "image", "diffusion", "ti2v", "kokoro", "tts", "audio"]):
+        return "multimodal"
+    if ".gguf" in low or "gguf" in low:
+        return "gguf"
+    return "llm"
+
+
 def role_folder_for(role):
     meta = ROLE_META.get(role) or ROLE_META["System Architect & Ragionamento"]
     return meta["folder"]
 
 
+def _norm_key(name):
+    s = re.sub(r"-000\d+-of-000\d+$", "", name.lower())
+    s = re.sub(r"\.(gguf|safetensors)$", "", s)
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _merge_or_add_model(models_map, candidate):
+    mid = candidate["id"]
+    nkey = _norm_key(mid)
+    source_rank = {"ramdisk": 4, "host_cache": 3, "ct_cache": 2, "api": 1}
+
+    existing_key = None
+    for k in list(models_map.keys()):
+        if k == mid or _norm_key(k) == nkey:
+            existing_key = k
+            break
+
+    if existing_key is None:
+        candidate["quant"] = detect_quant(mid)
+        candidate["kind"] = detect_kind(mid, candidate.get("cache_dir", ""))
+        models_map[mid] = candidate
+        return
+
+    ex = models_map[existing_key]
+    if candidate.get("size_gb", 0.0) > ex.get("size_gb", 0.0):
+        ex["size_gb"] = candidate["size_gb"]
+        ex["vram_est_gb"] = max(2.0, round(ex["size_gb"] * 1.15, 2))
+    if source_rank.get(candidate.get("source"), 0) > source_rank.get(ex.get("source"), 0):
+        ex["source"] = candidate["source"]
+        if candidate.get("cache_dir"):
+            ex["cache_dir"] = candidate["cache_dir"]
+    if len(mid) > len(existing_key) and "/" in mid:
+        models_map.pop(existing_key)
+        candidate["size_gb"] = ex["size_gb"]
+        candidate["vram_est_gb"] = ex["vram_est_gb"]
+        candidate["quant"] = detect_quant(mid)
+        candidate["kind"] = detect_kind(mid, candidate.get("cache_dir", ""))
+        models_map[mid] = candidate
+
+
 def _scan_cache_dir(cache_path, source_label):
-    found = {}
+    found = []
     if not cache_path:
         return found
     p = Path(cache_path)
@@ -439,7 +491,7 @@ def _scan_cache_dir(cache_path, source_label):
                 mid = dname[len("models--"):].replace("--", "/")
                 role = classify_model(mid)
                 sz = get_dir_size_gb(str(entry))
-                found[mid] = {
+                found.append({
                     "id": mid,
                     "size_gb": sz,
                     "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
@@ -447,21 +499,39 @@ def _scan_cache_dir(cache_path, source_label):
                     "role_folder": role_folder_for(role),
                     "source": source_label,
                     "cache_dir": str(entry),
-                }
+                })
+    return found
+
+
+def _scan_host_loose_models(cache_path, source_label):
+    found = []
+    if not cache_path:
+        return found
+    p = Path(cache_path)
+    if not p.exists():
+        return found
+    for root, _, files in os.walk(p, followlinks=False):
+        for fname in sorted(files):
+            if fname.lower().endswith((".gguf", ".safetensors")):
+                fp = Path(root) / fname
+                mid = fp.stem
+                sz = get_dir_size_gb(str(fp))
+                role = classify_model(mid)
+                found.append({
+                    "id": mid,
+                    "size_gb": sz,
+                    "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
+                    "role": role,
+                    "role_folder": role_folder_for(role),
+                    "source": source_label,
+                    "cache_dir": str(fp),
+                })
     return found
 
 
 def _find_model_sources_in_ct(u):
     cmd = """
-    for base in \
-      /root/.cache/huggingface/hub \
-      /home/*/.cache/huggingface/hub \
-      /opt/unsloth_data/huggingface/hub \
-      /opt/unsloth/models \
-      /opt/unsloth \
-      /var/lib/unsloth \
-      /root/models \
-      /models
+    for base in       /root/.cache/huggingface/hub       /home/*/.cache/huggingface/hub       /opt/unsloth_data/huggingface/hub       /opt/unsloth/models       /opt/unsloth       /var/lib/unsloth       /root/models       /models
     do
       if [ -d "$base" ]; then
         find "$base" -maxdepth 4 \( -type d -name "models--*" -o -type f \( -iname "*.gguf" -o -iname "*.safetensors" \) \) 2>/dev/null | while read -r item; do
@@ -499,68 +569,35 @@ def _find_model_sources_in_ct(u):
     return found
 
 
-def _scan_host_loose_models(cache_path):
-    found = {}
-    if not cache_path:
-        return found
-    p = Path(cache_path)
-    if not p.exists():
-        return found
-    for root, _, files in os.walk(p, followlinks=False):
-        for fname in sorted(files):
-            if fname.lower().endswith((".gguf", ".safetensors")):
-                fp = Path(root) / fname
-                mid = fp.stem
-                sz = get_dir_size_gb(str(fp))
-                if mid not in found:
-                    role = classify_model(mid)
-                    found[mid] = {
-                        "id": mid,
-                        "size_gb": sz,
-                        "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
-                        "role": role,
-                        "role_folder": role_folder_for(role),
-                        "source": "host_cache",
-                        "cache_dir": str(fp),
-                    }
-    return found
-
-
 def discover_models(cfg):
     models_map = {}
     u = cfg["unsloth"]
+    rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
+    host_dir = u.get("hf_cache_host_path", "")
 
-    # 1. Cache locale RAMDisk (inclusi sottocartelle per tipo e file gguf/safetensors)
-    models_map.update(_scan_cache_dir(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"), "ramdisk"))
-    for mid, info in _scan_host_loose_models(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")).items():
-        if mid not in models_map:
-            info["source"] = "ramdisk"
-            models_map[mid] = info
+    for item in _scan_cache_dir(rd_dir, "ramdisk"):
+        _merge_or_add_model(models_map, item)
+    for item in _scan_host_loose_models(rd_dir, "ramdisk"):
+        _merge_or_add_model(models_map, item)
 
-    # 2. Cache host / subvol se presente
-    for mid, info in _scan_cache_dir(u.get("hf_cache_host_path", ""), "host_cache").items():
-        if mid not in models_map:
-            models_map[mid] = info
-    for mid, info in _scan_host_loose_models(u.get("hf_cache_host_path", "")).items():
-        if mid not in models_map:
-            models_map[mid] = info
+    for item in _scan_cache_dir(host_dir, "host_cache"):
+        _merge_or_add_model(models_map, item)
+    for item in _scan_host_loose_models(host_dir, "host_cache"):
+        _merge_or_add_model(models_map, item)
 
-    # 3. Modelli presenti dentro il CT (es. 107 Unsloth)
     for mid, meta in _find_model_sources_in_ct(u).items():
-        if mid not in models_map:
-            role = classify_model(mid)
-            sz = meta.get("size_gb", 0.0)
-            models_map[mid] = {
-                "id": mid,
-                "size_gb": sz,
-                "vram_est_gb": max(2.0, round(sz * 1.15, 2)) if sz > 0 else 4.0,
-                "role": role,
-                "role_folder": role_folder_for(role),
-                "source": "ct_cache",
-                "cache_dir": meta.get("path", ""),
-            }
+        role = classify_model(mid)
+        sz = meta.get("size_gb", 0.0)
+        _merge_or_add_model(models_map, {
+            "id": mid,
+            "size_gb": sz,
+            "vram_est_gb": max(2.0, round(sz * 1.15, 2)) if sz > 0 else 4.0,
+            "role": role,
+            "role_folder": role_folder_for(role),
+            "source": "ct_cache",
+            "cache_dir": meta.get("path", ""),
+        })
 
-    # 4. Endpoint API OpenAI-compatibile se raggiungibile
     ep = u.get("endpoint_url", "").rstrip("/")
     if ep:
         req = urllib.request.Request(f"{ep}/models")
@@ -571,9 +608,9 @@ def discover_models(cfg):
                 data = json.loads(resp.read().decode("utf-8"))
                 for item in data.get("data", []):
                     mid = item.get("id")
-                    if mid and mid not in models_map:
+                    if mid:
                         role = classify_model(mid)
-                        models_map[mid] = {
+                        _merge_or_add_model(models_map, {
                             "id": mid,
                             "size_gb": 0.0,
                             "vram_est_gb": 4.0,
@@ -581,11 +618,11 @@ def discover_models(cfg):
                             "role_folder": role_folder_for(role),
                             "source": "api",
                             "cache_dir": "",
-                        }
+                        })
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             pass
 
-    return list(models_map.values())
+    return sorted(models_map.values(), key=lambda x: x["id"].lower())
 
 
 def _exec_in_ct(u, command_str):
@@ -606,6 +643,60 @@ def _exec_in_ct(u, command_str):
         return run_cmd(cmd)
     ctid = str(u.get("ctid", "107"))
     return run_cmd(["pct", "exec", ctid, "--", "bash", "-c", command_str])
+
+
+def test_connection_and_paths(u):
+    logs = []
+    ok = True
+    transport = u.get("transport", "pct")
+    ctid = str(u.get("ctid", "107"))
+    svc_name = u.get("service_name", "unsloth")
+    env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
+    host_cache = u.get("hf_cache_host_path", "")
+    ep = u.get("endpoint_url", "").rstrip("/")
+
+    if host_cache:
+        if Path(host_cache).exists():
+            logs.append(f"[OK] Cache Host presente sull'host: {host_cache}")
+        else:
+            logs.append(f"[WARN] Cache Host non trovata sull'host: {host_cache}")
+
+    if transport == "ssh":
+        if not u.get("ssh_host"):
+            logs.append("[ERR] Trasporto SSH selezionato ma SSH Host e vuoto.")
+            ok = False
+        else:
+            res = _exec_in_ct(u, f"echo CONN_OK; ls -la '{env_path}' 2>/dev/null || true; systemctl is-active '{svc_name}' 2>/dev/null || true")
+            if res.returncode == 0:
+                logs.append(f"[OK] Connessione SSH riuscita verso {u.get('ssh_user','root')}@{u.get('ssh_host')}:{u.get('ssh_port',22)}")
+            else:
+                logs.append(f"[ERR] Connessione SSH fallita: {res.stderr.strip() or res.stdout.strip()}")
+                ok = False
+    else:
+        st_res = run_cmd(["pct", "status", ctid])
+        if st_res.returncode == 0 and "running" in st_res.stdout:
+            logs.append(f"[OK] Container LXC {ctid} in esecuzione ({st_res.stdout.strip()})")
+            ex_res = _exec_in_ct(u, f"df -h /mnt/ramdisk 2>/dev/null || true; systemctl is-active '{svc_name}' 2>/dev/null || service '{svc_name}' status 2>/dev/null | head -n1 || true")
+            if ex_res.returncode == 0 and ex_res.stdout.strip():
+                for ln in ex_res.stdout.strip().splitlines():
+                    logs.append(f"[CT {ctid}] {ln}")
+        else:
+            logs.append(f"[ERR] Container LXC {ctid} non attivo o non raggiungibile: {st_res.stderr.strip() or st_res.stdout.strip()}")
+            ok = False
+
+    if ep:
+        req = urllib.request.Request(f"{ep}/models")
+        if u.get("api_token"):
+            req.add_header("Authorization", f"Bearer {u['api_token']}")
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                cnt = len(data.get("data", []))
+                logs.append(f"[OK] Endpoint API raggiungibile ({ep}/models) - {cnt} modelli esposti")
+        except Exception as exc:
+            logs.append(f"[WARN] Endpoint API {ep}/models non raggiungibile ora: {exc}")
+
+    return {"ok": ok, "logs": logs}
 
 
 def _remove_path(target: Path):
@@ -745,24 +836,38 @@ HTML_PAGE = """<!DOCTYPE html>
   <meta charset="utf-8" />
   <title>RAMDisk Orchestrator &amp; Unsloth Manager</title>
   <style>
-    body { font-family: monospace; background: #0a0f18; color: #e2e8f0; margin: 0; padding: 20px; }
-    .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; background: #111827; border: 1px solid #334155; padding: 14px 18px; margin-bottom: 18px; }
-    h1 { margin: 0; font-size: 18px; color: #38bdf8; }
-    .stats { font-size: 13px; color: #94a3b8; }
-    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    button { background: #0284c7; color: #ffffff; border: 1px solid #38bdf8; padding: 7px 12px; font-family: monospace; font-weight: bold; cursor: pointer; }
+    * { box-sizing: border-box; }
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; background: #0b1120; color: #e2e8f0; margin: 0; padding: 18px; }
+    .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; background: #111827; border: 1px solid #334155; border-radius: 6px; padding: 14px 18px; margin-bottom: 14px; }
+    h1 { margin: 0 0 4px 0; font-size: 18px; color: #38bdf8; letter-spacing: 0.5px; }
+    .stats { font-size: 12px; color: #94a3b8; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button { background: #0284c7; color: #ffffff; border: 1px solid #38bdf8; border-radius: 4px; padding: 7px 12px; font-family: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
     button:hover { background: #0369a1; }
+    button.secondary { background: #1e293b; border-color: #475569; color: #e2e8f0; }
+    button.secondary:hover { background: #334155; }
     button.danger { background: #991b1b; border-color: #f87171; }
-    .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 18px; }
-    .card { background: #111827; border: 1px solid #334155; padding: 14px 18px; margin-bottom: 16px; }
-    .card h3 { margin-top: 0; font-size: 14px; color: #f8fafc; border-bottom: 1px solid #1e293b; padding-bottom: 8px; }
-    .role-desc { font-size: 12px; color: #cbd5e1; margin: 8px 0 6px 0; line-height: 1.4; }
-    .role-folder { font-size: 12px; color: #38bdf8; background: #0f172a; border: 1px solid #1e293b; padding: 5px 8px; margin-bottom: 10px; }
-    .model-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }
-    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-    label { font-size: 12px; color: #cbd5e1; display: flex; flex-direction: column; gap: 4px; }
-    input, select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; padding: 6px 8px; font-family: monospace; font-size: 12px; }
-    pre { background: #05080f; color: #4ade80; border: 1px solid #1e293b; padding: 12px; max-height: 220px; overflow-y: auto; font-size: 12px; margin: 0; }
+    button.danger:hover { background: #7f1d1d; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; background: #111827; border: 1px solid #334155; border-radius: 6px; padding: 12px 16px; margin-bottom: 16px; }
+    .toolbar input, .toolbar select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 4px; padding: 6px 10px; font-family: inherit; font-size: 12px; }
+    .cols { display: grid; grid-template-columns: repeat(3, minmax(300px, 1fr)); gap: 14px; margin-bottom: 16px; }
+    @media (max-width: 1024px) { .cols { grid-template-columns: 1fr; } }
+    .card { background: #111827; border: 1px solid #334155; border-radius: 6px; padding: 14px 16px; margin-bottom: 16px; }
+    .card h3 { margin: 0 0 8px 0; font-size: 14px; color: #f8fafc; border-bottom: 1px solid #1e293b; padding-bottom: 8px; }
+    .role-desc { font-size: 12px; color: #94a3b8; margin: 0 0 8px 0; line-height: 1.4; }
+    .role-folder { font-size: 11px; color: #7dd3fc; background: #0f172a; border: 1px solid #1e293b; border-radius: 4px; padding: 5px 8px; margin-bottom: 10px; word-break: break-all; }
+    .model-list { max-height: 360px; overflow-y: auto; padding-right: 4px; }
+    .model-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 4px; border-bottom: 1px solid #1e293b; font-size: 12px; }
+    .model-name { word-break: break-word; color: #f1f5f9; }
+    .model-meta { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .tag { font-size: 10px; padding: 2px 6px; border-radius: 3px; background: #0f172a; border: 1px solid #334155; color: #94a3b8; }
+    .tag.rd { border-color: #0284c7; color: #7dd3fc; }
+    .size-val { color: #cbd5e1; font-weight: 700; min-width: 58px; text-align: right; }
+    .grid-cfg { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; align-items: end; }
+    label { font-size: 11px; color: #cbd5e1; display: flex; flex-direction: column; gap: 4px; }
+    input, select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 4px; padding: 6px 8px; font-family: inherit; font-size: 12px; width: 100%; }
+    .actions-cfg { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    pre { background: #05080f; color: #4ade80; border: 1px solid #1e293b; border-radius: 4px; padding: 12px; max-height: 220px; overflow-y: auto; font-size: 12px; margin: 0; white-space: pre-wrap; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -772,49 +877,79 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="stats" id="ramdiskStats">Caricamento stato RAMDisk...</div>
     </div>
     <div class="controls">
-      <label style="flex-direction:row;align-items:center;gap:6px;">
-        <input type="checkbox" id="cleanUnselected" checked /> Pulisci non selezionati
+      <label style="flex-direction:row;align-items:center;gap:6px;font-size:12px;">
+        <input type="checkbox" id="cleanUnselected" checked style="width:auto;" /> Pulisci non selezionati
       </label>
       <button id="startBtn">Avvia / Applica RAMDisk</button>
       <button id="clearBtn" class="danger">Svuota RAMDisk</button>
-      <button id="refreshBtn">Aggiorna</button>
+      <button id="refreshBtn" class="secondary">Aggiorna</button>
     </div>
+  </div>
+
+  <div class="toolbar">
+    <input id="searchInput" type="search" placeholder="Cerca modello (nome, quant, repo)..." style="flex:1;min-width:220px;" />
+    <select id="kindFilter" style="width:165px;">
+      <option value="all">Tipo: Tutti</option>
+      <option value="llm">LLM</option>
+      <option value="gguf">GGUF</option>
+      <option value="embedding">Embedding</option>
+      <option value="multimodal">Multimodale / Audio</option>
+    </select>
+    <select id="quantFilter" style="width:165px;">
+      <option value="all">Quant: Tutte</option>
+    </select>
+    <select id="sourceFilter" style="width:170px;">
+      <option value="all">Origine: Tutte</option>
+      <option value="ramdisk">In RAMDisk</option>
+      <option value="ct_cache">Nel CT</option>
+      <option value="host_cache">Cache Host</option>
+      <option value="api">Solo API</option>
+    </select>
+    <button id="resetFiltersBtn" class="secondary">Reset Filtri</button>
   </div>
 
   <div class="cols">
     <div class="card">
       <h3>1. Coding</h3>
-      <div class="role-desc">Modelli per scrittura codice, patch, test e debug sui progetti del CT 106 (Projects).</div>
+      <div class="role-desc">Generazione codice, patch, test e debug sui progetti del CT 106 (Projects).</div>
       <div class="role-folder">Folder: <code>/mnt/ramdisk/models/coding</code></div>
-      <div id="col-coding"></div>
+      <div id="col-coding" class="model-list"></div>
     </div>
     <div class="card">
       <h3>2. System Architect &amp; Ragionamento</h3>
-      <div class="role-desc">Modelli per pianificazione architetturale, analisi multi-step e coordinamento flussi/agenti.</div>
+      <div class="role-desc">Pianificazione architetturale, analisi multi-step e coordinamento flussi/agenti.</div>
       <div class="role-folder">Folder: <code>/mnt/ramdisk/models/architect</code></div>
-      <div id="col-arch"></div>
+      <div id="col-arch" class="model-list"></div>
     </div>
     <div class="card">
       <h3>3. Embedding &amp; Fast Triage</h3>
-      <div class="role-desc">Modelli leggeri per embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e routing veloce.</div>
+      <div class="role-desc">Embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e routing veloce.</div>
       <div class="role-folder">Folder: <code>/mnt/ramdisk/models/embedding-triage</code></div>
-      <div id="col-embed"></div>
+      <div id="col-embed" class="model-list"></div>
     </div>
   </div>
 
   <div class="card">
     <h3>Autenticazione &amp; Connessioni</h3>
     <div class="role-folder">Configurazione persistente programma: <code>/opt/ramdisk-orchestrator/config.json</code></div>
-    <div class="row" style="justify-content:flex-start;gap:16px;">
-      <label>Token WebUI <input id="cfgWebToken" type="password" style="width:180px;"></label>
-      <label>Trasporto <select id="cfgTransport"><option value="pct">pct</option><option value="ssh">ssh</option></select></label>
-      <label>CTID <input id="cfgCtid" style="width:80px;"></label>
-      <label>SSH Host <input id="cfgSshHost" placeholder="opzionale" style="width:140px;"></label>
-      <label>Endpoint API <input id="cfgEndpoint" style="width:240px;"></label>
-      <label>File nel CT <input id="cfgPathInCt" style="width:210px;"></label>
-      <label>Servizio <input id="cfgService" style="width:160px;"></label>
-      <label>Cache Host <input id="cfgCacheHost" style="width:320px;"></label>
+    <div class="grid-cfg">
+      <label>Token WebUI <input id="cfgWebToken" type="password" /></label>
+      <label>Trasporto
+        <select id="cfgTransport">
+          <option value="pct">pct</option>
+          <option value="ssh">ssh</option>
+        </select>
+      </label>
+      <label>CTID <input id="cfgCtid" /></label>
+      <label>SSH Host <input id="cfgSshHost" placeholder="opzionale per pct" /></label>
+      <label>Endpoint API <input id="cfgEndpoint" /></label>
+      <label>File nel CT <input id="cfgPathInCt" /></label>
+      <label>Servizio <input id="cfgService" /></label>
+      <label>Cache Host <input id="cfgCacheHost" /></label>
+    </div>
+    <div class="actions-cfg">
       <button id="saveCfgBtn">Salva Connessione</button>
+      <button id="testConnBtn" class="secondary">Testa Connessione e Percorsi</button>
     </div>
   </div>
 
@@ -825,6 +960,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <script>
     let currentModels = [];
+    let checkedIds = new Set();
 
     function getToken() {
       const q = new URLSearchParams(window.location.search).get("token");
@@ -843,12 +979,34 @@ HTML_PAGE = """<!DOCTYPE html>
     function appendLog(lines) {
       const box = document.getElementById("logBox");
       const arr = Array.isArray(lines) ? lines : [String(lines)];
-      box.textContent += "\\n" + arr.join("\\n");
+      box.textContent += "\n" + arr.join("\n");
       box.scrollTop = box.scrollHeight;
     }
 
-    function renderModels(models) {
-      currentModels = models || [];
+    function populateQuantFilter(models) {
+      const sel = document.getElementById("quantFilter");
+      const prev = sel.value || "all";
+      const quants = Array.from(new Set((models || []).map(m => m.quant).filter(Boolean))).sort();
+      sel.innerHTML = `<option value="all">Quant: Tutte</option>` + quants.map(q => `<option value="${q}">${q}</option>`).join("");
+      if (quants.includes(prev)) sel.value = prev;
+    }
+
+    function passesFilters(m) {
+      const qText = (document.getElementById("searchInput").value || "").trim().toLowerCase();
+      const kindVal = document.getElementById("kindFilter").value;
+      const quantVal = document.getElementById("quantFilter").value;
+      const srcVal = document.getElementById("sourceFilter").value;
+
+      if (qText && !m.id.toLowerCase().includes(qText) && !(m.quant || "").toLowerCase().includes(qText)) {
+        return false;
+      }
+      if (kindVal !== "all" && m.kind !== kindVal) return false;
+      if (quantVal !== "all" && m.quant !== quantVal) return false;
+      if (srcVal !== "all" && m.source !== srcVal) return false;
+      return true;
+    }
+
+    function renderFilteredModels() {
       const coding = document.getElementById("col-coding");
       const arch = document.getElementById("col-arch");
       const embed = document.getElementById("col-embed");
@@ -856,24 +1014,59 @@ HTML_PAGE = """<!DOCTYPE html>
       arch.innerHTML = "";
       embed.innerHTML = "";
 
-      if (!currentModels.length) {
-        coding.innerHTML = "<div class='model-item'>Nessun modello rilevato</div>";
-        arch.innerHTML = "<div class='model-item'>Nessun modello rilevato</div>";
-        embed.innerHTML = "<div class='model-item'>Nessun modello rilevato</div>";
+      const filtered = (currentModels || []).filter(passesFilters);
+      if (!filtered.length) {
+        const emptyHtml = "<div class='model-item'>Nessun modello corrispondente ai filtri</div>";
+        coding.innerHTML = emptyHtml;
+        arch.innerHTML = emptyHtml;
+        embed.innerHTML = emptyHtml;
         return;
       }
 
-      for (const m of currentModels) {
-        const checked = m.source === "ramdisk" ? "checked" : "";
+      for (const m of filtered) {
+        const isChecked = checkedIds.has(m.id);
         const item = document.createElement("div");
         item.className = "model-item";
-        item.innerHTML = `
-          <label style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
-            <input type="checkbox" class="model-cb" value="${m.id}" ${checked} />
-            <span>${m.id}</span>
-          </label>
-          <span style="color:#94a3b8;">${m.size_gb || 0} GB</span>
-        `;
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "model-cb";
+        cb.value = m.id;
+        cb.checked = isChecked;
+        cb.style.width = "auto";
+        cb.addEventListener("change", () => {
+          if (cb.checked) checkedIds.add(m.id);
+          else checkedIds.delete(m.id);
+        });
+
+        const left = document.createElement("label");
+        left.style.flexDirection = "row";
+        left.style.alignItems = "center";
+        left.style.gap = "8px";
+        left.style.cursor = "pointer";
+        left.appendChild(cb);
+
+        const spanName = document.createElement("span");
+        spanName.className = "model-name";
+        spanName.textContent = m.id;
+        left.appendChild(spanName);
+
+        const right = document.createElement("div");
+        right.className = "model-meta";
+
+        const srcTag = document.createElement("span");
+        srcTag.className = m.source === "ramdisk" ? "tag rd" : "tag";
+        srcTag.textContent = m.source === "ramdisk" ? "RAMDISK" : (m.quant || m.source);
+        right.appendChild(srcTag);
+
+        const szSpan = document.createElement("span");
+        szSpan.className = "size-val";
+        szSpan.textContent = (Number(m.size_gb || 0)).toFixed(2) + " GB";
+        right.appendChild(szSpan);
+
+        item.appendChild(left);
+        item.appendChild(right);
+
         if (m.role === "Coding") coding.appendChild(item);
         else if (m.role === "Embedding & Fast Triage") embed.appendChild(item);
         else arch.appendChild(item);
@@ -891,7 +1084,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const data = await res.json();
       const rd = data.ramdisk || {};
       document.getElementById("ramdiskStats").textContent =
-        `RAMDisk Cache: ${rd.used_gb || 0} GB / ${rd.max_gb || 40} GB (Libero FS: ${rd.free_fs_gb || 0} GB) | Progetti CT: ${rd.projects_ctid || "106"}`;
+        `RAMDisk Cache: ${Number(rd.used_gb || 0).toFixed(2)} GB / ${rd.max_gb || 40} GB (Libero FS: ${Number(rd.free_fs_gb || 0).toFixed(2)} GB) | Progetti CT: ${rd.projects_ctid || "106"}`;
 
       const u = (data.config && data.config.unsloth) || {};
       document.getElementById("cfgTransport").value = u.transport || "pct";
@@ -901,12 +1094,29 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("cfgPathInCt").value = u.config_path_in_ct || "/opt/unsloth.env";
       document.getElementById("cfgService").value = u.service_name || "unsloth";
       document.getElementById("cfgCacheHost").value = u.hf_cache_host_path || "";
-      renderModels(data.models || []);
+
+      currentModels = data.models || [];
+      checkedIds = new Set(currentModels.filter(m => m.source === "ramdisk").map(m => m.id));
+      populateQuantFilter(currentModels);
+      renderFilteredModels();
     }
+
+    for (const id of ["searchInput", "kindFilter", "quantFilter", "sourceFilter"]) {
+      document.getElementById(id).addEventListener("input", renderFilteredModels);
+      document.getElementById(id).addEventListener("change", renderFilteredModels);
+    }
+
+    document.getElementById("resetFiltersBtn").addEventListener("click", () => {
+      document.getElementById("searchInput").value = "";
+      document.getElementById("kindFilter").value = "all";
+      document.getElementById("quantFilter").value = "all";
+      document.getElementById("sourceFilter").value = "all";
+      renderFilteredModels();
+    });
 
     document.getElementById("startBtn").addEventListener("click", async () => {
       const tok = getToken();
-      const selected = Array.from(document.querySelectorAll(".model-cb:checked")).map(el => el.value);
+      const selected = Array.from(checkedIds);
       const clean = document.getElementById("cleanUnselected").checked;
       const res = await fetch("/api/start", {
         method: "POST",
@@ -930,9 +1140,8 @@ HTML_PAGE = """<!DOCTYPE html>
       await loadState();
     });
 
-    document.getElementById("saveCfgBtn").addEventListener("click", async () => {
-      const tok = getToken();
-      const payload = {
+    function collectConnPayload() {
+      return {
         unsloth: {
           transport: document.getElementById("cfgTransport").value,
           ctid: document.getElementById("cfgCtid").value.trim(),
@@ -943,14 +1152,29 @@ HTML_PAGE = """<!DOCTYPE html>
           hf_cache_host_path: document.getElementById("cfgCacheHost").value.trim()
         }
       };
+    }
+
+    document.getElementById("saveCfgBtn").addEventListener("click", async () => {
+      const tok = getToken();
       const res = await fetch("/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(tok ? { "X-Auth-Token": tok } : {}) },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(collectConnPayload())
       });
       const data = await res.json();
       appendLog(data.logs || ["Configurazione connessione salvata."]);
       await loadState();
+    });
+
+    document.getElementById("testConnBtn").addEventListener("click", async () => {
+      const tok = getToken();
+      const res = await fetch("/api/test-connection", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(tok ? { "X-Auth-Token": tok } : {}) },
+        body: JSON.stringify(collectConnPayload())
+      });
+      const data = await res.json();
+      appendLog(data.logs || ["Test completato."]);
     });
 
     document.getElementById("refreshBtn").addEventListener("click", loadState);
@@ -1045,6 +1269,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, clear_ramdisk(cfg))
             return
 
+        if path == "/api/test-connection":
+            u_in = data.get("unsloth", {})
+            u_tmp = dict(cfg.get("unsloth", {}))
+            for k in ["transport", "ctid", "endpoint_url", "config_path_in_ct", "service_name", "hf_cache_host_path", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
+                if k in u_in:
+                    u_tmp[k] = u_in[k]
+            self._send_json(200, test_connection_and_paths(u_tmp))
+            return
+
         if path == "/api/config":
             u_in = data.get("unsloth", {})
             u_cfg = cfg.setdefault("unsloth", {})
@@ -1074,7 +1307,6 @@ def main():
 if __name__ == "__main__":
     main()
 PYEOF
-
   if [[ ! -f "$ORCH_APP" ]] || ! cmp -s "$tmp_app" "$ORCH_APP"; then
     mv "$tmp_app" "$ORCH_APP"
     chmod 755 "$ORCH_APP"
