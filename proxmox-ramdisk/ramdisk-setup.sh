@@ -23,6 +23,10 @@ DEFAULT_CONFIG_PATH_IN_CT="${CONFIG_PATH_IN_CT:-/opt/unsloth.env}"
 DEFAULT_SERVICE_NAME="${SERVICE_NAME:-unsloth}"
 DEFAULT_RAMDISK_MAX_GB="${RAMDISK_MAX_GB:-40}"
 DEFAULT_GPU_VRAM_MAX_GB="${GPU_VRAM_MAX_GB:-16}"
+DEFAULT_HERMES_CTID="${HERMES_CTID:-105}"
+DEFAULT_HERMES_ENDPOINT="${HERMES_ENDPOINT:-http://192.168.1.217:8888/v1}"
+DEFAULT_HERMES_CONFIG_PATH="${HERMES_CONFIG_PATH:-/opt/hermes/config.env}"
+DEFAULT_HERMES_SERVICE="${HERMES_SERVICE:-hermes}"
 
 # ------------------------------------------------------------------------------
 # Palette colori richiesta:
@@ -228,6 +232,18 @@ ensure_orchestrator_files() {
     "ssh_host": "",
     "ssh_port": 22,
     "ssh_password": ""
+  },
+  "hermes": {
+    "transport": "pct",
+    "ctid": "${DEFAULT_HERMES_CTID}",
+    "endpoint_url": "${DEFAULT_HERMES_ENDPOINT}",
+    "api_token": "",
+    "config_path_in_ct": "${DEFAULT_HERMES_CONFIG_PATH}",
+    "service_name": "${DEFAULT_HERMES_SERVICE}",
+    "ssh_user": "root",
+    "ssh_host": "",
+    "ssh_port": 22,
+    "ssh_password": ""
   }
 }
 EOF
@@ -328,6 +344,17 @@ def load_config():
     u.setdefault("ssh_host", "")
     u.setdefault("ssh_port", 22)
     u.setdefault("ssh_password", "")
+    h = cfg.setdefault("hermes", {})
+    h.setdefault("transport", "pct")
+    h.setdefault("ctid", "105")
+    h.setdefault("endpoint_url", "http://192.168.1.217:8888/v1")
+    h.setdefault("api_token", "")
+    h.setdefault("config_path_in_ct", "/opt/hermes/config.env")
+    h.setdefault("service_name", "hermes")
+    h.setdefault("ssh_user", "root")
+    h.setdefault("ssh_host", "")
+    h.setdefault("ssh_port", 22)
+    h.setdefault("ssh_password", "")
     return cfg
 
 
@@ -777,10 +804,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="card">
     <h3>Autenticazione &amp; Connessioni</h3>
+    <div class="role-folder">Configurazione persistente programma: <code>/opt/ramdisk-orchestrator/config.json</code></div>
     <div class="row" style="justify-content:flex-start;gap:16px;">
       <label>Token WebUI <input id="cfgWebToken" type="password" style="width:180px;"></label>
       <label>Trasporto <select id="cfgTransport"><option value="pct">pct</option><option value="ssh">ssh</option></select></label>
       <label>CTID <input id="cfgCtid" style="width:80px;"></label>
+      <label>SSH Host <input id="cfgSshHost" placeholder="opzionale" style="width:140px;"></label>
       <label>Endpoint API <input id="cfgEndpoint" style="width:240px;"></label>
       <label>File nel CT <input id="cfgPathInCt" style="width:210px;"></label>
       <label>Servizio <input id="cfgService" style="width:160px;"></label>
@@ -867,6 +896,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const u = (data.config && data.config.unsloth) || {};
       document.getElementById("cfgTransport").value = u.transport || "pct";
       document.getElementById("cfgCtid").value = u.ctid || "107";
+      document.getElementById("cfgSshHost").value = u.ssh_host || "";
       document.getElementById("cfgEndpoint").value = u.endpoint_url || "";
       document.getElementById("cfgPathInCt").value = u.config_path_in_ct || "/opt/unsloth.env";
       document.getElementById("cfgService").value = u.service_name || "unsloth";
@@ -906,6 +936,7 @@ HTML_PAGE = """<!DOCTYPE html>
         unsloth: {
           transport: document.getElementById("cfgTransport").value,
           ctid: document.getElementById("cfgCtid").value.trim(),
+          ssh_host: document.getElementById("cfgSshHost").value.trim(),
           endpoint_url: document.getElementById("cfgEndpoint").value.trim(),
           config_path_in_ct: document.getElementById("cfgPathInCt").value.trim(),
           service_name: document.getElementById("cfgService").value.trim(),
@@ -1017,7 +1048,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/config":
             u_in = data.get("unsloth", {})
             u_cfg = cfg.setdefault("unsloth", {})
-            for k in ["transport", "ctid", "endpoint_url", "config_path_in_ct", "service_name", "hf_cache_host_path", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
+            for k in ["transport", "ctid", "endpoint_url", "api_token", "config_path_in_ct", "service_name", "hf_cache_host_path", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
                 if k in u_in:
                     u_cfg[k] = u_in[k]
             if "projects_ctid" in data:
@@ -1025,7 +1056,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "ramdisk_workspace_dir" in data:
                 cfg["ramdisk_workspace_dir"] = str(data["ramdisk_workspace_dir"])
             save_config(cfg)
-            self._send_json(200, {"ok": True, "logs": ["Configurazione connessione salvata."]})
+            self._send_json(200, {"ok": True, "logs": [f"Configurazione connessione salvata in {CONFIG_PATH}."]})
             return
 
         self._send_json(404, {"error": "Not found"})
