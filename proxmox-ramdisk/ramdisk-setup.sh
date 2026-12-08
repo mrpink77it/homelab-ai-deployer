@@ -940,7 +940,7 @@ def clear_ramdisk(cfg):
     return {"ok": True, "removed": removed, "logs": [f"Svuotata cache RAMDisk ({len(removed)} modelli rimossi)"]}
 
 
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="it">
 <head>
   <meta charset="utf-8" />
