@@ -316,6 +316,7 @@ h.setdefault("ssh_password", "")
 with open(path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 PYEOF
+    chmod 600 "$ORCH_CFG"
   fi
   sleep 1
 
@@ -1043,7 +1044,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <h3>Autenticazione &amp; Connessioni</h3>
     <div class="role-folder">Configurazione persistente: <code>/opt/ramdisk-orchestrator/config.json</code> | Export RAMDisk: <code>/mnt/ramdisk/config</code></div>
     <div class="grid-cfg">
-      <label>Token WebUI <input id="cfgWebToken" type="text" /></label>
+      <label>Token WebUI <input id="cfgWebToken" type="text" placeholder="incolla token da config.json" /></label>
       <label>RAMDisk Max GB <input id="cfgRamdiskMaxGb" type="number" step="1" /></label>
       <label>GPU VRAM Max GB <input id="cfgGpuMaxGb" type="number" step="0.5" /></label>
       <label>Progetti CTID <input id="cfgProjectsCtid" /></label>
@@ -1084,6 +1085,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="actions-cfg">
       <button id="saveCfgBtn">Salva Connessione</button>
       <button id="testConnBtn" class="secondary">Testa Connessione e Percorsi</button>
+      <button id="applyTokenBtn" class="secondary">Applica Token &amp; Ricarica</button>
     </div>
   </div>
 
@@ -1097,17 +1099,17 @@ HTML_PAGE = """<!DOCTYPE html>
     let checkedIds = new Set();
 
     function getToken() {
-      const q = new URLSearchParams(window.location.search).get("token");
-      if (q && q.trim()) {
-        const cleanQ = q.trim();
-        localStorage.setItem("ramdisk_orch_token", cleanQ);
-        return cleanQ;
-      }
       const inp = document.getElementById("cfgWebToken");
       if (inp && inp.value.trim()) {
         const cleanV = inp.value.trim();
         localStorage.setItem("ramdisk_orch_token", cleanV);
         return cleanV;
+      }
+      const q = new URLSearchParams(window.location.search).get("token");
+      if (q && q.trim()) {
+        const cleanQ = q.trim();
+        localStorage.setItem("ramdisk_orch_token", cleanQ);
+        return cleanQ;
       }
       return (localStorage.getItem("ramdisk_orch_token") || "").trim();
     }
@@ -1132,7 +1134,12 @@ HTML_PAGE = """<!DOCTYPE html>
         data = { error: txt || ("HTTP " + res.status) };
       }
       if (!res.ok) {
-        return { ok: false, status: res.status, error: data.error || ("HTTP " + res.status), logs: data.logs || ["Errore HTTP " + res.status + ": " + (data.error || "Unauthorized")] };
+        return {
+          ok: false,
+          status: res.status,
+          error: data.error || ("HTTP " + res.status),
+          logs: data.logs || ["Errore HTTP " + res.status + ": " + (data.error || "Unauthorized")]
+        };
       }
       return Object.assign({ ok: true, status: res.status }, data);
     }
@@ -1230,7 +1237,7 @@ HTML_PAGE = """<!DOCTYPE html>
     async function loadState() {
       const data = await apiRequest("/api/state");
       if (!data.ok) {
-        document.getElementById("ramdiskStats").textContent = "Errore caricamento stato (" + data.error + ") - verifica il Token WebUI in basso e clicca Aggiorna";
+        document.getElementById("ramdiskStats").textContent = "Errore caricamento stato (" + data.error + ") - incolla il Token WebUI in basso e clicca 'Applica Token & Ricarica'";
         appendLog(data.logs || ["Errore /api/state: " + data.error]);
         return;
       }
@@ -1245,7 +1252,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const u = cfg.unsloth || {};
       const h = cfg.hermes || {};
 
-      if (cfg.web_token && !document.getElementById("cfgWebToken").value.trim()) {
+      if (cfg.web_token) {
         document.getElementById("cfgWebToken").value = cfg.web_token;
         localStorage.setItem("ramdisk_orch_token", cfg.web_token);
       }
@@ -1364,11 +1371,21 @@ HTML_PAGE = """<!DOCTYPE html>
       appendLog(data.logs || ["Test completato."]);
     });
 
+    document.getElementById("applyTokenBtn").addEventListener("click", async () => {
+      const tokVal = document.getElementById("cfgWebToken").value.trim();
+      if (tokVal) localStorage.setItem("ramdisk_orch_token", tokVal);
+      appendLog("Applicazione token e ricaricamento stato...");
+      await loadState();
+    });
+
     document.getElementById("refreshBtn").addEventListener("click", loadState);
 
-    const savedTok = getToken();
-    if (savedTok) {
-      document.getElementById("cfgWebToken").value = savedTok;
+    const qTok = (new URLSearchParams(window.location.search).get("token") || "").trim();
+    const sTok = (localStorage.getItem("ramdisk_orch_token") || "").trim();
+    const initialTok = qTok || sTok;
+    if (initialTok) {
+      localStorage.setItem("ramdisk_orch_token", initialTok);
+      document.getElementById("cfgWebToken").value = initialTok;
     }
     loadState();
   </script>
