@@ -431,10 +431,17 @@ def _find_model_sources_in_ct(u):
       /home/*/.cache/huggingface/hub \
       /opt/unsloth_data/huggingface/hub \
       /opt/unsloth/models \
-      /var/lib/unsloth
+      /opt/unsloth \
+      /var/lib/unsloth \
+      /root/models \
+      /models
     do
       if [ -d "$base" ]; then
-        find "$base" -maxdepth 3 -type d -name "models--*" 2>/dev/null || true
+        find "$base" -maxdepth 4 \( -type d -name "models--*" -o -type f \( -iname "*.gguf" -o -iname "*.safetensors" \) \) 2>/dev/null | while read -r item; do
+          sz=$(du -sbL "$item" 2>/dev/null | awk '{print $1}')
+          [ -z "$sz" ] && sz=0
+          printf "%s\t%s\n" "$item" "$sz"
+        done
       fi
     done
     """
@@ -443,14 +450,52 @@ def _find_model_sources_in_ct(u):
         return {}
     found = {}
     for line in res.stdout.splitlines():
-        full_dir = line.strip()
-        if not full_dir:
+        line = line.strip()
+        if not line or "\t" not in line:
             continue
-        dname = Path(full_dir).name
+        full_path, raw_sz = line.split("\t", 1)
+        try:
+            sz_gb = round(int(raw_sz) / (1024 ** 3), 2)
+        except ValueError:
+            sz_gb = 0.0
+        p_obj = Path(full_path)
+        dname = p_obj.name
         if dname.startswith("models--"):
             mid = dname[len("models--"):].replace("--", "/")
-            if mid not in found:
-                found[mid] = full_dir
+        else:
+            mid = p_obj.stem if p_obj.is_file() else dname
+        if mid not in found or sz_gb > found[mid]["size_gb"]:
+            found[mid] = {
+                "path": full_path,
+                "size_gb": sz_gb,
+            }
+    return found
+
+
+def _scan_host_loose_models(cache_path):
+    found = {}
+    if not cache_path:
+        return found
+    p = Path(cache_path)
+    if not p.exists():
+        return found
+    for root, _, files in os.walk(p, followlinks=False):
+        for fname in sorted(files):
+            if fname.lower().endswith((".gguf", ".safetensors")):
+                fp = Path(root) / fname
+                mid = fp.stem
+                sz = get_dir_size_gb(str(fp))
+                if mid not in found:
+                    role = classify_model(mid)
+                    found[mid] = {
+                        "id": mid,
+                        "size_gb": sz,
+                        "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
+                        "role": role,
+                        "role_folder": role_folder_for(role),
+                        "source": "host_cache",
+                        "cache_dir": str(fp),
+                    }
     return found
 
 
@@ -458,26 +503,34 @@ def discover_models(cfg):
     models_map = {}
     u = cfg["unsloth"]
 
-    # 1. Cache locale RAMDisk (inclusi sottocartelle per tipo)
+    # 1. Cache locale RAMDisk (inclusi sottocartelle per tipo e file gguf/safetensors)
     models_map.update(_scan_cache_dir(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"), "ramdisk"))
+    for mid, info in _scan_host_loose_models(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")).items():
+        if mid not in models_map:
+            info["source"] = "ramdisk"
+            models_map[mid] = info
 
     # 2. Cache host / subvol se presente
     for mid, info in _scan_cache_dir(u.get("hf_cache_host_path", ""), "host_cache").items():
         if mid not in models_map:
             models_map[mid] = info
+    for mid, info in _scan_host_loose_models(u.get("hf_cache_host_path", "")).items():
+        if mid not in models_map:
+            models_map[mid] = info
 
     # 3. Modelli presenti dentro il CT (es. 107 Unsloth)
-    for mid, ct_path in _find_model_sources_in_ct(u).items():
+    for mid, meta in _find_model_sources_in_ct(u).items():
         if mid not in models_map:
             role = classify_model(mid)
+            sz = meta.get("size_gb", 0.0)
             models_map[mid] = {
                 "id": mid,
-                "size_gb": 0.0,
-                "vram_est_gb": 4.0,
+                "size_gb": sz,
+                "vram_est_gb": max(2.0, round(sz * 1.15, 2)) if sz > 0 else 4.0,
                 "role": role,
                 "role_folder": role_folder_for(role),
                 "source": "ct_cache",
-                "cache_dir": ct_path,
+                "cache_dir": meta.get("path", ""),
             }
 
     # 4. Endpoint API OpenAI-compatibile se raggiungibile
@@ -586,18 +639,23 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
             except Exception as exc:
                 logs.append(f"Errore copia da host per {mid}: {exc}")
         elif mid in ct_sources:
-            ct_src = ct_sources[mid]
+            ct_meta = ct_sources[mid]
+            ct_src = ct_meta["path"] if isinstance(ct_meta, dict) else ct_meta
             tmp_stage = Path(tempfile.mkdtemp(prefix="rd_stage_"))
             ctid = str(u.get("ctid", "107"))
-            staged_target = tmp_stage / safe_name
+            staged_target = tmp_stage / Path(ct_src).name
             cp_res = run_cmd(["pct", "pull", ctid, ct_src, str(staged_target)])
             if cp_res.returncode == 0 and staged_target.exists():
                 try:
-                    shutil.move(str(staged_target), str(dst))
+                    if staged_target.is_file():
+                        final_dst = role_dir / staged_target.name
+                        shutil.move(str(staged_target), str(final_dst))
+                    else:
+                        shutil.move(str(staged_target), str(dst))
                     copied.append(mid)
-                    logs.append(f"Copiato da CT {ctid} ({ct_src}) in {dst}: {mid}")
+                    logs.append(f"Copiato da CT {ctid} ({ct_src}) in {role_dir}: {mid}")
                 except Exception as exc:
-                    logs.append(f"Errore spostamento in {dst} per {mid}: {exc}")
+                    logs.append(f"Errore spostamento in {role_dir} per {mid}: {exc}")
             else:
                 logs.append(f"Impossibile prelevare {ct_src} dal CT {ctid}: {cp_res.stderr.strip() or cp_res.stdout.strip()}")
             shutil.rmtree(tmp_stage, ignore_errors=True)
