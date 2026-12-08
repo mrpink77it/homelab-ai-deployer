@@ -15,6 +15,8 @@ ORCH_DIR="/opt/ramdisk-orchestrator"
 ORCH_CFG="${ORCH_DIR}/config.json"
 ORCH_APP="${ORCH_DIR}/app.py"
 ORCH_SERVICE="/etc/systemd/system/ramdisk-orchestrator.service"
+MOUNT_SCRIPT="/usr/local/bin/mount-ramdisk.sh"
+INIT_SERVICE="/etc/systemd/system/ramdisk-init.service"
 RESTORE_HOOK="/usr/local/bin/ramdisk-unsloth-restore.sh"
 RESTORE_SERVICE="/etc/systemd/system/ramdisk-unsloth-restore.service"
 ORIG_ENV_BACKUP="/var/backups/unsloth-configs/unsloth.env.orig"
@@ -27,16 +29,6 @@ DEFAULT_SERVICE_NAME="${SERVICE_NAME:-unsloth}"
 DEFAULT_RAMDISK_MAX_GB="${RAMDISK_MAX_GB:-40}"
 DEFAULT_GPU_VRAM_MAX_GB="${GPU_VRAM_MAX_GB:-16}"
 
-# ------------------------------------------------------------------------------
-# Palette colori richiesta:
-# - Assente: rosso
-# - Riavvio: arancione
-# - Ciclo passato: verde
-# - TUI: bianco
-# - Debug: grigio
-# - Step installazione: bianco e grigio
-# - Report: neutro, evidenzia SOLO nome CT e IP, resto bianco e grigio
-# ------------------------------------------------------------------------------
 C_ABSENT='\033[1;31m'       # Assente -> Rosso
 C_RESTART='\033[38;5;208m'   # Riavvio -> Arancione
 C_PASSED='\033[1;32m'       # Ciclo passato -> Verde
@@ -106,6 +98,84 @@ wait_ct_running() {
   return 1
 }
 
+ensure_ramdisk_init_unit() {
+  step_main "Configurazione /usr/local/bin/mount-ramdisk.sh e ramdisk-init.service"
+
+  cat > "$MOUNT_SCRIPT" <<'EOF'
+#!/bin/bash
+mkdir -p /mnt/ramdisk/models /mnt/ramdisk/workspace
+chmod 775 /mnt/ramdisk /mnt/ramdisk/models /mnt/ramdisk/workspace
+chown -R 100000:100000 /mnt/ramdisk/workspace
+chmod -R 775 /mnt/ramdisk/models
+EOF
+  chmod 755 "$MOUNT_SCRIPT"
+  step_sub "Aggiornato $MOUNT_SCRIPT"
+
+  cat > "$INIT_SERVICE" <<'EOF'
+[Unit]
+Description=Inizializza sottodirectory e permessi su /mnt/ramdisk
+After=mnt-ramdisk.mount
+RequiresMountsFor=/mnt/ramdisk
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mount-ramdisk.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$INIT_SERVICE"
+  step_sub "Aggiornato $INIT_SERVICE"
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable ramdisk-init.service >/dev/null 2>&1 || true
+  systemctl start ramdisk-init.service >/dev/null 2>&1 || "$MOUNT_SCRIPT"
+  step_sub "Abilitato ed eseguito ramdisk-init.service"
+}
+
+ensure_host_ramdisk_mount() {
+  local size_gb="${1:-${DEFAULT_RAMDISK_MAX_GB}}"
+  local fstab_line="tmpfs /mnt/ramdisk tmpfs defaults,size=${size_gb}G,mode=0775 0 0"
+
+  step_main "Configurazione e verifica montaggio tmpfs su /mnt/ramdisk in /etc/fstab"
+  mkdir -p /mnt/ramdisk
+  touch /etc/fstab
+
+  if grep -Eq '^[^#]*[[:space:]]/mnt/ramdisk[[:space:]]' /etc/fstab; then
+    sed -i -E "s|^[^#]*[[:space:]]/mnt/ramdisk[[:space:]].*|${fstab_line}|" /etc/fstab
+    step_sub "Aggiornata voce /mnt/ramdisk in /etc/fstab (size=${size_gb}G)"
+  else
+    log_absent "Voce /mnt/ramdisk assente in /etc/fstab: aggiungo tmpfs (${size_gb}G)"
+    echo "$fstab_line" >> /etc/fstab
+    step_sub "Aggiunta voce /mnt/ramdisk in /etc/fstab"
+  fi
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  local cur_fstype
+  cur_fstype="$(findmnt -n -o FSTYPE /mnt/ramdisk 2>/dev/null | tail -n1 || true)"
+  if [[ "$cur_fstype" != "tmpfs" ]]; then
+    log_restart "Montaggio /mnt/ramdisk come tmpfs (${size_gb}G)..."
+    mount -a >/dev/null 2>&1 || true
+    cur_fstype="$(findmnt -n -o FSTYPE /mnt/ramdisk 2>/dev/null | tail -n1 || true)"
+    if [[ "$cur_fstype" != "tmpfs" ]]; then
+      mount -t tmpfs -o "defaults,size=${size_gb}G,mode=0775" tmpfs /mnt/ramdisk
+    fi
+  else
+    mount -o "remount,size=${size_gb}G,mode=0775" /mnt/ramdisk >/dev/null 2>&1 || true
+  fi
+
+  cur_fstype="$(findmnt -n -o FSTYPE /mnt/ramdisk 2>/dev/null | tail -n1 || true)"
+  if [[ "$cur_fstype" == "tmpfs" ]] && mountpoint -q /mnt/ramdisk; then
+    chmod 0775 /mnt/ramdisk
+    step_sub "Verificato montaggio /mnt/ramdisk: fstype=${cur_fstype} ($(findmnt -n -o SOURCE,SIZE,AVAIL /mnt/ramdisk 2>/dev/null | tr -s ' ' | head -n1))"
+    return 0
+  else
+    log_absent "Verifica fallita: /mnt/ramdisk non risulta montato come tmpfs (fstype=${cur_fstype:-none})"
+    return 1
+  fi
+}
+
 remove_ramdisk_from_all_lxc() {
   tui_banner "RIMOZIONE MOUNTPOINT /mnt/ramdisk DAI CONTAINER LXC"
 
@@ -165,12 +235,16 @@ uninstall_orchestrator_and_ramdisk() {
     log_absent "Unit ramdisk-orchestrator.service non presente."
   fi
 
+  if systemctl list-unit-files | grep -q '^ramdisk-init.service'; then
+    systemctl disable ramdisk-init.service >/dev/null 2>&1 || true
+  fi
+
   if systemctl list-unit-files | grep -q '^ramdisk-unsloth-restore.service'; then
     systemctl disable ramdisk-unsloth-restore.service >/dev/null 2>&1 || true
   fi
 
-  step_main "Rimozione unit, hook e file orchestratore"
-  rm -f "$ORCH_SERVICE" "$RESTORE_SERVICE" "$RESTORE_HOOK"
+  step_main "Rimozione unit, hook, script init e file orchestratore"
+  rm -f "$ORCH_SERVICE" "$INIT_SERVICE" "$MOUNT_SCRIPT" "$RESTORE_SERVICE" "$RESTORE_HOOK"
   systemctl daemon-reload >/dev/null 2>&1 || true
   dbg "Ricaricato daemon systemd"
 
@@ -192,6 +266,7 @@ uninstall_orchestrator_and_ramdisk() {
 
   if grep -Eq '[[:space:]]/mnt/ramdisk[[:space:]]' /etc/fstab 2>/dev/null; then
     sed -i -E '/[[:space:]]\/mnt\/ramdisk[[:space:]]/d' /etc/fstab
+    systemctl daemon-reload >/dev/null 2>&1 || true
     step_sub "Rimossa voce /mnt/ramdisk da /etc/fstab"
   fi
 
@@ -228,6 +303,11 @@ RD_MODELS="/mnt/ramdisk/models"
 
 [ -f "$CFG_FILE" ] || exit 0
 
+if ! findmnt -n -o FSTYPE /mnt/ramdisk 2>/dev/null | grep -q "^tmpfs$"; then
+  mount -a >/dev/null 2>&1 || mount -t tmpfs -o defaults,size=40G,mode=0775 tmpfs /mnt/ramdisk >/dev/null 2>&1 || true
+fi
+/usr/local/bin/mount-ramdisk.sh >/dev/null 2>&1 || mkdir -p /mnt/ramdisk/models /mnt/ramdisk/workspace /mnt/ramdisk/config
+
 CTID="$(python3 -c "import json; d=json.load(open('${CFG_FILE}')); print(d.get('unsloth',{}).get('ctid','107'))" 2>/dev/null || echo "107")"
 ENV_PATH="$(python3 -c "import json; d=json.load(open('${CFG_FILE}')); print(d.get('unsloth',{}).get('config_path_in_ct','/opt/unsloth.env'))" 2>/dev/null || echo "/opt/unsloth.env")"
 SVC_NAME="$(python3 -c "import json; d=json.load(open('${CFG_FILE}')); print(d.get('unsloth',{}).get('service_name','unsloth'))" 2>/dev/null || echo "unsloth")"
@@ -255,7 +335,7 @@ EOF
   cat > "$RESTORE_SERVICE" <<EOF
 [Unit]
 Description=Restore Original Unsloth Config and Clear Volatile RAMDisk on Proxmox Boot
-After=local-fs.target mnt-ramdisk.mount
+After=local-fs.target mnt-ramdisk.mount ramdisk-init.service
 Before=ramdisk-orchestrator.service
 
 [Service]
@@ -273,9 +353,7 @@ EOF
 
 ensure_orchestrator_files() {
   step_main "Preparazione directory e file di RAMDisk Orchestrator (Unsloth)"
-  mkdir -p "$ORCH_DIR" /mnt/ramdisk/models /mnt/ramdisk/workspace /mnt/ramdisk/config /var/backups/unsloth-configs
-  dbg "Directory verificate: $ORCH_DIR, /mnt/ramdisk/models, /mnt/ramdisk/workspace, /mnt/ramdisk/config, /var/backups/unsloth-configs"
-  sleep 1
+  mkdir -p "$ORCH_DIR" /var/backups/unsloth-configs
 
   if [[ ! -f "$ORCH_CFG" ]]; then
     log_absent "File $ORCH_CFG non trovato: generazione nuova configurazione."
@@ -354,6 +432,13 @@ with open(path, "w", encoding="utf-8") as f:
 PYEOF
     chmod 600 "$ORCH_CFG"
   fi
+
+  local cfg_rd_gb
+  cfg_rd_gb="$(python3 -c "import json; d=json.load(open('${ORCH_CFG}')); print(d.get('ramdisk_max_gb', ${DEFAULT_RAMDISK_MAX_GB}))" 2>/dev/null || echo "${DEFAULT_RAMDISK_MAX_GB}")"
+  ensure_host_ramdisk_mount "$cfg_rd_gb" || exit 1
+  ensure_ramdisk_init_unit
+  mkdir -p /mnt/ramdisk/config
+  dbg "Directory verificate: $ORCH_DIR, /mnt/ramdisk/models, /mnt/ramdisk/workspace, /mnt/ramdisk/config, /var/backups/unsloth-configs"
   sleep 1
 
   local tmp_app
@@ -364,6 +449,7 @@ import http.server
 import json
 import os
 import re
+import shlex
 import shutil
 import socketserver
 import subprocess
@@ -380,17 +466,17 @@ ROLE_META = {
     "Coding": {
         "title": "1. Coding",
         "description": "Generazione codice, patch, test e debug sui progetti del CT 106 (Projects).",
-        "folder": "/mnt/ramdisk/models/coding",
+        "folder": "/mnt/ramdisk/models",
     },
     "System Architect & Ragionamento": {
         "title": "2. System Architect & Ragionamento",
         "description": "Pianificazione architetturale, analisi multi-step e coordinamento flussi/agenti.",
-        "folder": "/mnt/ramdisk/models/architect",
+        "folder": "/mnt/ramdisk/models",
     },
     "Embedding & Fast Triage": {
         "title": "3. Embedding & Fast Triage",
         "description": "Embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e routing veloce.",
-        "folder": "/mnt/ramdisk/models/embedding-triage",
+        "folder": "/mnt/ramdisk/models",
     },
 }
 
@@ -417,7 +503,10 @@ def load_config():
     u.setdefault("api_token", "")
     u.setdefault("config_path_in_ct", "/opt/unsloth.env")
     u.setdefault("service_name", "unsloth")
-    u.setdefault("hf_cache_host_path", f"/rpool/data/subvol-{u.get('ctid', '107')}-disk-0/opt/unsloth_data/huggingface/hub")
+    u.setdefault(
+        "hf_cache_host_path",
+        f"/rpool/data/subvol-{u.get('ctid', '107')}-disk-0/opt/unsloth_data/huggingface/hub",
+    )
     u.setdefault("ssh_user", "root")
     u.setdefault("ssh_host", "")
     u.setdefault("ssh_port", 22)
@@ -466,6 +555,30 @@ def _detect_ct_rootfs(path_obj: Path):
         if i >= 2 and parts[i - 2] == "lxc" and part == "rootfs":
             return Path(*parts[: i + 1])
     return None
+
+
+def _get_ct_rootfs_on_host(ctid: str, hint_path: str = ""):
+    if hint_path:
+        inferred = _detect_ct_rootfs(Path(hint_path))
+        if inferred and inferred.exists():
+            return inferred
+    for candidate in (
+        Path(f"/rpool/data/subvol-{ctid}-disk-0"),
+        Path(f"/var/lib/lxc/{ctid}/rootfs"),
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _map_ct_path_to_host(ct_path: str, ctid: str, hint_path: str = ""):
+    if not ct_path or not ct_path.startswith("/"):
+        return None
+    rootfs = _get_ct_rootfs_on_host(ctid, hint_path=hint_path)
+    if rootfs is None:
+        return None
+    mapped = rootfs / ct_path.lstrip("/")
+    return mapped if mapped.exists() else None
 
 
 def _resolve_target_stat(fp: Path, ct_rootfs=None):
@@ -593,8 +706,7 @@ def detect_kind(model_id, cache_dir=""):
 
 
 def role_folder_for(role):
-    meta = ROLE_META.get(role) or ROLE_META["System Architect & Ragionamento"]
-    return meta["folder"]
+    return "/mnt/ramdisk/models"
 
 
 def _norm_key(name):
@@ -632,8 +744,8 @@ def _merge_or_add_model(models_map, candidate):
     if len(mid) > len(existing_key) and "/" in mid:
         models_map.pop(existing_key)
         candidate["size_bytes"] = ex.get("size_bytes", 0)
-        candidate["size_gb"] = ex["size_gb"]
-        candidate["vram_est_gb"] = ex["vram_est_gb"]
+        candidate["size_gb"] = ex.get("size_gb", 0)
+        candidate["vram_est_gb"] = ex.get("vram_est_gb", 0)
         candidate["quant"] = detect_quant(mid)
         candidate["kind"] = detect_kind(mid, candidate.get("cache_dir", ""))
         models_map[mid] = candidate
@@ -662,7 +774,7 @@ def _scan_cache_dir(cache_path, source_label, ct_rootfs=None):
                     "size_gb": sz,
                     "vram_est_gb": max(0.5, round(sz * 1.15, 2)),
                     "role": role,
-                    "role_folder": role_folder_for(role),
+                    "role_folder": "/mnt/ramdisk/models",
                     "source": source_label,
                     "cache_dir": str(entry),
                 })
@@ -696,7 +808,7 @@ def _scan_host_loose_models(cache_path, source_label, ct_rootfs=None):
                     "size_gb": sz,
                     "vram_est_gb": max(0.5, round(sz * 1.15, 2)),
                     "role": role,
-                    "role_folder": role_folder_for(role),
+                    "role_folder": "/mnt/ramdisk/models",
                     "source": source_label,
                     "cache_dir": str(fp),
                 })
@@ -780,8 +892,7 @@ def discover_models(cfg):
     rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
     host_dir = u.get("hf_cache_host_path", "")
     ctid = str(u.get("ctid", "107"))
-    default_rootfs = Path(f"/rpool/data/subvol-{ctid}-disk-0")
-    ct_rootfs = default_rootfs if default_rootfs.exists() else _detect_ct_rootfs(Path(host_dir))
+    ct_rootfs = _get_ct_rootfs_on_host(ctid, hint_path=host_dir)
 
     for item in _scan_cache_dir(rd_dir, "ramdisk", ct_rootfs=ct_rootfs):
         _merge_or_add_model(models_map, item)
@@ -803,7 +914,7 @@ def discover_models(cfg):
             "size_gb": sz,
             "vram_est_gb": max(0.5, round(sz * 1.15, 2)) if sz > 0 else 4.0,
             "role": role,
-            "role_folder": role_folder_for(role),
+            "role_folder": "/mnt/ramdisk/models",
             "source": "ct_cache",
             "cache_dir": meta.get("path", ""),
         })
@@ -826,7 +937,7 @@ def discover_models(cfg):
                             "size_gb": 0.0,
                             "vram_est_gb": 4.0,
                             "role": role,
-                            "role_folder": role_folder_for(role),
+                            "role_folder": "/mnt/ramdisk/models",
                             "source": "api",
                             "cache_dir": "",
                         })
@@ -868,12 +979,13 @@ def _restore_original_unsloth_env(u, logs):
             logs.append(f"Ripristinata configurazione originale da {ORIG_BACKUP_PATH} in {env_path}")
 
     if not restored:
+        q_env = shlex.quote(env_path)
         cmd = (
-            f"mkdir -p \"$(dirname '{env_path}')\" && "
-            f"touch '{env_path}' && "
-            f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' '{env_path}' > '{env_path}.tmp' || true; "
-            f"{{ cat '{env_path}.tmp'; echo 'HF_HUB_CACHE=/opt/unsloth_data/huggingface/hub'; echo 'RAMDISK_ACTIVE=0'; }} > '{env_path}' && "
-            f"rm -f '{env_path}.tmp'"
+            f"mkdir -p \"$(dirname {q_env})\" && "
+            f"touch {q_env} && "
+            f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' {q_env} > {q_env}.tmp || true; "
+            f"{{ cat {q_env}.tmp; echo 'HF_HUB_CACHE=/opt/unsloth_data/huggingface/hub'; echo 'RAMDISK_ACTIVE=0'; }} > {q_env} && "
+            f"rm -f {q_env}.tmp"
         )
         res = _exec_in_ct(u, cmd)
         if res.returncode == 0:
@@ -881,7 +993,10 @@ def _restore_original_unsloth_env(u, logs):
         else:
             logs.append(f"Avviso ripristino {env_path}: {res.stderr.strip() or res.stdout.strip()}")
 
-    rst_res = _exec_in_ct(u, f"(systemctl restart '{svc_name}' 2>/dev/null || service '{svc_name}' restart 2>/dev/null || true)")
+    rst_res = _exec_in_ct(
+        u,
+        f"(systemctl restart {shlex.quote(svc_name)} 2>/dev/null || service {shlex.quote(svc_name)} restart 2>/dev/null || true)",
+    )
     if rst_res.returncode == 0:
         logs.append(f"Riavviato servizio {svc_name} con configurazione originale")
 
@@ -907,7 +1022,10 @@ def test_connection_and_paths(u, label="unsloth"):
             logs.append(f"[ERR] [{label}] Trasporto SSH selezionato ma SSH Host e vuoto.")
             ok = False
         else:
-            res = _exec_in_ct(u, f"echo CONN_OK; ls -la '{env_path}' 2>/dev/null || true; systemctl is-active '{svc_name}' 2>/dev/null || true")
+            res = _exec_in_ct(
+                u,
+                f"echo CONN_OK; ls -la {shlex.quote(env_path)} 2>/dev/null || true; systemctl is-active {shlex.quote(svc_name)} 2>/dev/null || true",
+            )
             if res.returncode == 0:
                 logs.append(f"[OK] [{label}] Connessione SSH riuscita verso {u.get('ssh_user','root')}@{u.get('ssh_host')}:{u.get('ssh_port',22)}")
             else:
@@ -917,7 +1035,10 @@ def test_connection_and_paths(u, label="unsloth"):
         st_res = run_cmd(["pct", "status", ctid])
         if st_res.returncode == 0 and "running" in st_res.stdout:
             logs.append(f"[OK] [{label}] Container LXC {ctid} in esecuzione ({st_res.stdout.strip()})")
-            ex_res = _exec_in_ct(u, f"df -h /mnt/ramdisk 2>/dev/null || true; systemctl is-active '{svc_name}' 2>/dev/null || service '{svc_name}' status 2>/dev/null | head -n1 || true")
+            ex_res = _exec_in_ct(
+                u,
+                f"df -h /mnt/ramdisk 2>/dev/null || true; systemctl is-active {shlex.quote(svc_name)} 2>/dev/null || service {shlex.quote(svc_name)} status 2>/dev/null | head -n1 || true",
+            )
             if ex_res.returncode == 0 and ex_res.stdout.strip():
                 for ln in ex_res.stdout.strip().splitlines():
                     logs.append(f"[CT {ctid}] {ln}")
@@ -947,16 +1068,41 @@ def _remove_path(target: Path):
         shutil.rmtree(target)
 
 
+def _flatten_role_subdirs(rd_models: Path, logs):
+    if not rd_models.exists():
+        return
+    for child in list(rd_models.iterdir()):
+        if not child.is_dir() or child.is_symlink() or child.name.startswith("models--"):
+            continue
+        for item in list(child.iterdir()):
+            dst = rd_models / item.name
+            if dst.exists():
+                _remove_path(item)
+            else:
+                shutil.move(str(item), str(dst))
+        shutil.rmtree(child, ignore_errors=True)
+        logs.append(f"Appiattita sottocartella {child.name} in {rd_models}")
+
+
+def _fast_copy_tree_preserve_links(src: Path, dst: Path):
+    if src.is_file():
+        shutil.copyfile(src, dst)
+        shutil.copystat(src, dst)
+        return
+    shutil.copytree(src, dst, symlinks=True, copy_function=shutil.copyfile)
+
+
 def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
     sync_ramdisk_config_files(cfg)
     u = cfg["unsloth"]
+    ctid = str(u.get("ctid", "107"))
     rd_models = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
     rd_models.mkdir(parents=True, exist_ok=True)
-    for meta in ROLE_META.values():
-        Path(meta["folder"]).mkdir(parents=True, exist_ok=True)
-
-    host_cache = Path(u.get("hf_cache_host_path", ""))
     logs = []
+    _flatten_role_subdirs(rd_models, logs)
+
+    host_cache_str = (u.get("hf_cache_host_path") or "").strip()
+    host_cache = Path(host_cache_str) if host_cache_str else None
     copied = []
     removed = []
 
@@ -966,97 +1112,109 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
     if not selected_set:
         logs.append("Attenzione: nessun modello selezionato nella WebUI.")
 
+    if clean_unselected and rd_models.exists():
+        for entry in list(rd_models.iterdir()):
+            if entry.name.startswith("models--"):
+                mid = entry.name[len("models--"):].replace("--", "/")
+                if mid not in selected_set:
+                    _remove_path(entry)
+                    removed.append(mid)
+                    logs.append(f"Rimosso da RAMDisk (non selezionato): {mid}")
+            elif entry.is_file() and entry.suffix.lower() in (".gguf", ".safetensors"):
+                if entry.stem not in selected_set and entry.name not in selected_set:
+                    _remove_path(entry)
+                    removed.append(entry.stem)
+                    logs.append(f"Rimosso file modello da RAMDisk (non selezionato): {entry.name}")
+
     ct_sources = _find_model_sources_in_ct(u)
     target_destinations = set()
 
     for mid in selected_set:
         safe_name = "models--" + mid.replace("/", "--")
-        role = classify_model(mid)
-        role_dir = Path(role_folder_for(role))
-        role_dir.mkdir(parents=True, exist_ok=True)
-
-        dst = role_dir / safe_name
-        legacy_flat = rd_models / safe_name
+        dst = rd_models / safe_name
 
         if dst.exists():
-            target_destinations.add(str(dst.resolve()))
-            logs.append(f"Gia presente in RAMDisk ({role_dir}): {mid}")
-            continue
-
-        if legacy_flat.exists():
-            try:
-                shutil.move(str(legacy_flat), str(dst))
+            sz_existing = get_dir_size_bytes(str(dst))
+            if sz_existing > 0:
                 target_destinations.add(str(dst.resolve()))
-                copied.append(mid)
-                logs.append(f"Spostato in cartella ruolo {role_dir}: {mid}")
+                logs.append(f"Gia presente in RAMDisk ({rd_models}): {mid} ({round(sz_existing / (1024**3), 2)} GB)")
                 continue
-            except Exception as exc:
-                logs.append(f"Errore spostamento {mid} in {role_dir}: {exc}")
+            else:
+                _remove_path(dst)
+                logs.append(f"Rimossa directory vuota residua per {mid}, procedo con ricopia...")
 
-        src_host = host_cache / safe_name if str(host_cache) else None
-        if src_host and src_host.exists():
-            try:
-                shutil.copytree(src_host, dst, symlinks=False)
-                target_destinations.add(str(dst.resolve()))
-                copied.append(mid)
-                logs.append(f"Copiato da host in {dst}: {mid}")
-            except Exception as exc:
-                logs.append(f"Errore copia da host per {mid}: {exc}")
+        direct_src = None
+        if host_cache and (host_cache / safe_name).exists():
+            direct_src = host_cache / safe_name
         elif mid in ct_sources:
             ct_meta = ct_sources[mid]
             ct_src = ct_meta["path"] if isinstance(ct_meta, dict) else ct_meta
-            tmp_stage = Path(tempfile.mkdtemp(prefix="rd_stage_"))
-            ctid = str(u.get("ctid", "107"))
+            mapped_host = _map_ct_path_to_host(ct_src, ctid, hint_path=host_cache_str)
+            if mapped_host and mapped_host.exists():
+                direct_src = mapped_host
+
+        if direct_src is not None:
+            src_bytes = get_dir_size_bytes(str(direct_src))
+            st_vfs = os.statvfs("/mnt/ramdisk")
+            avail_bytes = st_vfs.f_bavail * st_vfs.f_frsize
+            if src_bytes > avail_bytes:
+                logs.append(
+                    f"[ERR] Spazio RAMDisk insufficiente per {mid}: richiesti {round(src_bytes / (1024**3), 2)} GB, "
+                    f"disponibili {round(avail_bytes / (1024**3), 2)} GB."
+                )
+                continue
+
+            final_dst = (rd_models / direct_src.name) if direct_src.is_file() else dst
+            try:
+                _fast_copy_tree_preserve_links(direct_src, final_dst)
+                target_destinations.add(str(final_dst.resolve()))
+                copied.append(mid)
+                logs.append(
+                    f"Copiato direttamente da host ZFS ({direct_src}) in {final_dst}: "
+                    f"{mid} ({round(src_bytes / (1024**3), 2)} GB)"
+                )
+            except Exception as exc:
+                _remove_path(final_dst)
+                logs.append(f"Errore copia diretta da host per {mid}: {exc}")
+        elif mid in ct_sources:
+            ct_meta = ct_sources[mid]
+            ct_src = ct_meta["path"] if isinstance(ct_meta, dict) else ct_meta
+            tmp_stage = Path(tempfile.mkdtemp(prefix="rd_stage_", dir="/mnt/ramdisk"))
             staged_target = tmp_stage / Path(ct_src).name
             cp_res = run_cmd(["pct", "pull", ctid, ct_src, str(staged_target)])
             if cp_res.returncode == 0 and staged_target.exists():
                 try:
-                    if staged_target.is_file():
-                        final_dst = role_dir / staged_target.name
-                        shutil.move(str(staged_target), str(final_dst))
-                        target_destinations.add(str(final_dst.resolve()))
-                    else:
-                        shutil.move(str(staged_target), str(dst))
-                        target_destinations.add(str(dst.resolve()))
+                    final_dst = (rd_models / staged_target.name) if staged_target.is_file() else dst
+                    shutil.move(str(staged_target), str(final_dst))
+                    target_destinations.add(str(final_dst.resolve()))
                     copied.append(mid)
-                    logs.append(f"Copiato da CT {ctid} ({ct_src}) in {role_dir}: {mid}")
+                    logs.append(f"Copiato da CT {ctid} ({ct_src}) in {final_dst}: {mid}")
                 except Exception as exc:
-                    logs.append(f"Errore spostamento in {role_dir} per {mid}: {exc}")
+                    logs.append(f"Errore spostamento in {rd_models} per {mid}: {exc}")
             else:
                 logs.append(f"Impossibile prelevare {ct_src} dal CT {ctid}: {cp_res.stderr.strip() or cp_res.stdout.strip()}")
             shutil.rmtree(tmp_stage, ignore_errors=True)
         else:
-            logs.append(f"Sorgente non trovata su host ({host_cache}) ne su CT ({u.get('ctid', '107')}) per: {mid}")
-
-    if clean_unselected and rd_models.exists():
-        for root, dirs, files in os.walk(rd_models, followlinks=False):
-            for dname in list(dirs):
-                if dname.startswith("models--"):
-                    entry = Path(root) / dname
-                    mid = dname[len("models--"):].replace("--", "/")
-                    if str(entry.resolve()) not in target_destinations:
-                        _remove_path(entry)
-                        removed.append(mid)
-                        logs.append(f"Rimosso da RAMDisk (non selezionato): {mid}")
-            for fname in list(files):
-                if fname.lower().endswith((".gguf", ".safetensors")):
-                    fp = Path(root) / fname
-                    if str(fp.resolve()) not in target_destinations:
-                        _remove_path(fp)
-                        removed.append(fp.stem)
-                        logs.append(f"Rimosso file modello da RAMDisk (non selezionato): {fname}")
+            logs.append(f"Sorgente non trovata su host ne su CT ({ctid}) per: {mid}")
 
     env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
     svc_name = u.get("service_name", "unsloth")
     active_list = ",".join(sorted(selected_set))
-    role_folders_json = json.dumps({k: v["folder"] for k, v in ROLE_META.items()})
+    q_env = shlex.quote(env_path)
+    q_svc = shlex.quote(svc_name)
+    q_models_dir = shlex.quote(str(rd_models))
+    q_active = shlex.quote(active_list)
     remote_cmd = (
-        f"mkdir -p \"$(dirname '{env_path}')\" && "
-        f"touch '{env_path}' && "
-        f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' '{env_path}' > '{env_path}.tmp' || true; "
-        f"{{ cat '{env_path}.tmp'; echo 'HF_HUB_CACHE=/mnt/ramdisk/models'; echo 'RAMDISK_ACTIVE=1'; echo \"RAMDISK_MODELS={active_list}\"; echo \"RAMDISK_ROLE_FOLDERS='{role_folders_json}'\"; }} > '{env_path}' && "
-        f"rm -f '{env_path}.tmp' && "
-        f"(systemctl restart '{svc_name}' 2>/dev/null || service '{svc_name}' restart 2>/dev/null || true)"
+        f"mkdir -p \"$(dirname {q_env})\" && "
+        f"touch {q_env} && "
+        f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' {q_env} > {q_env}.tmp || true; "
+        f"{{ cat {q_env}.tmp; "
+        f"printf 'HF_HUB_CACHE=%s\\n' {q_models_dir}; "
+        f"printf 'RAMDISK_ACTIVE=1\\n'; "
+        f"printf 'RAMDISK_MODELS=%s\\n' {q_active}; "
+        f"printf 'RAMDISK_ROLE_FOLDERS=%s\\n' {q_models_dir}; }} > {q_env} && "
+        f"rm -f {q_env}.tmp && "
+        f"(systemctl restart {q_svc} 2>/dev/null || service {q_svc} restart 2>/dev/null || true)"
     )
     res = _exec_in_ct(u, remote_cmd)
     if res.returncode != 0:
@@ -1089,6 +1247,7 @@ def clear_ramdisk(cfg):
                     fp = Path(root) / fname
                     _remove_path(fp)
                     removed.append(fp.stem)
+        _flatten_role_subdirs(rd_models, logs)
     logs.append(f"Scaricata RAMDisk ({len(removed)} modelli rimossi)")
     _restore_original_unsloth_env(cfg.get("unsloth", {}), logs)
     return {"ok": True, "removed": removed, "logs": logs}
@@ -1178,19 +1337,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <h3>1. Coding</h3>
       <div class="role-desc">Generazione codice, patch, test e debug sui progetti del CT 106 (Projects).</div>
-      <div class="role-folder">Folder: <code>/mnt/ramdisk/models/coding</code></div>
+      <div class="role-folder">Folder: <code>/mnt/ramdisk/models</code></div>
       <div id="col-coding" class="model-list"></div>
     </div>
     <div class="card">
       <h3>2. System Architect &amp; Ragionamento</h3>
       <div class="role-desc">Pianificazione architetturale, analisi multi-step e coordinamento flussi/agenti.</div>
-      <div class="role-folder">Folder: <code>/mnt/ramdisk/models/architect</code></div>
+      <div class="role-folder">Folder: <code>/mnt/ramdisk/models</code></div>
       <div id="col-arch" class="model-list"></div>
     </div>
     <div class="card">
       <h3>3. Embedding &amp; Fast Triage</h3>
       <div class="role-desc">Embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e routing veloce.</div>
-      <div class="role-folder">Folder: <code>/mnt/ramdisk/models/embedding-triage</code></div>
+      <div class="role-folder">Folder: <code>/mnt/ramdisk/models</code></div>
       <div id="col-embed" class="model-list"></div>
     </div>
   </div>
@@ -1448,6 +1607,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("startBtn").addEventListener("click", async () => {
       const selected = Array.from(checkedIds);
       const clean = document.getElementById("cleanUnselected").checked;
+      appendLog("Avvio caricamento RAMDisk in corso...");
       const data = await apiRequest("/api/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1686,8 +1846,8 @@ PYEOF
   cat > "$tmp_svc" <<EOF
 [Unit]
 Description=Proxmox RAMDisk Orchestrator WebUI & API
-After=network.target mnt-ramdisk.mount ramdisk-unsloth-restore.service
-Wants=mnt-ramdisk.mount
+After=network.target mnt-ramdisk.mount ramdisk-init.service ramdisk-unsloth-restore.service
+Wants=mnt-ramdisk.mount ramdisk-init.service
 
 [Service]
 Type=simple
@@ -1720,6 +1880,40 @@ EOF
   systemctl restart ramdisk-orchestrator.service >/dev/null 2>&1 || true
   sleep 1
   log_passed "Servizio ramdisk-orchestrator.service attivo e riallineato."
+}
+
+verify_install_ramdisk() {
+  step_main "Verifica finale del montaggio RAMDisk su host, init e servizi"
+  local fstype
+  fstype="$(findmnt -n -o FSTYPE /mnt/ramdisk 2>/dev/null | tail -n1 || true)"
+  if [[ "$fstype" == "tmpfs" ]]; then
+    step_sub "Host /mnt/ramdisk montato come tmpfs ($(findmnt -n -o SIZE,USED,AVAIL /mnt/ramdisk 2>/dev/null | tr -s ' ' | head -n1))"
+  else
+    log_absent "Host /mnt/ramdisk non risulta tmpfs (fstype=${fstype:-none})"
+    return 1
+  fi
+
+  if [[ -x "/usr/local/bin/mount-ramdisk.sh" ]] && systemctl is-enabled --quiet ramdisk-init.service; then
+    step_sub "Script /usr/local/bin/mount-ramdisk.sh e servizio ramdisk-init.service attivi/abilitati"
+  else
+    log_absent "mount-ramdisk.sh o ramdisk-init.service mancanti/non abilitati"
+    return 1
+  fi
+
+  if grep -Eq '^[^#]*[[:space:]]/mnt/ramdisk[[:space:]]+tmpfs[[:space:]]' /etc/fstab; then
+    step_sub "Voce /mnt/ramdisk presente e valida in /etc/fstab"
+  else
+    log_absent "Voce /mnt/ramdisk mancante in /etc/fstab"
+    return 1
+  fi
+
+  if systemctl is-active --quiet ramdisk-orchestrator.service; then
+    step_sub "Servizio ramdisk-orchestrator.service attivo"
+  else
+    log_absent "Servizio ramdisk-orchestrator.service non attivo"
+    return 1
+  fi
+  return 0
 }
 
 get_ct_ip() {
@@ -1869,6 +2063,7 @@ EOF
 
 run_ramdisk_lxc_setup_and_report() {
   ensure_orchestrator_files
+  verify_install_ramdisk || return 1
 
   local web_port="${DEFAULT_WEB_PORT}"
   local web_token=""
@@ -2035,9 +2230,6 @@ run_ramdisk_lxc_setup_and_report() {
     sleep 1
   done
 
-  # ----------------------------------------------------------------------------
-  # Report finale neutro: evidenzia SOLO nome CT e IP, resto bianco e grigio
-  # ----------------------------------------------------------------------------
   echo -e "\n${C_REP_MAIN}====================================================================================================${C_NC}"
   echo -e "${C_REP_MAIN}                                REPORT FINALE CONTAINER LXC                                         ${C_NC}"
   echo -e "${C_REP_MAIN}====================================================================================================${C_NC}"
