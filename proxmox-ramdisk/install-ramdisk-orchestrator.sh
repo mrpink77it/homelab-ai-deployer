@@ -210,6 +210,8 @@ ensure_orchestrator_files() {
   "listen_port": ${DEFAULT_WEB_PORT},
   "web_token": "${gen_token}",
   "ramdisk_models_dir": "/mnt/ramdisk/models",
+  "ramdisk_workspace_dir": "/mnt/ramdisk/workspace",
+  "projects_ctid": "106",
   "backup_dir": "/var/backups/unsloth-configs",
   "max_backups": 10,
   "ramdisk_max_gb": ${DEFAULT_RAMDISK_MAX_GB},
@@ -242,6 +244,8 @@ with open(path, "r", encoding="utf-8") as f:
 data.setdefault("listen_host", "0.0.0.0")
 data.setdefault("listen_port", ${DEFAULT_WEB_PORT})
 data.setdefault("ramdisk_models_dir", "/mnt/ramdisk/models")
+data.setdefault("ramdisk_workspace_dir", "/mnt/ramdisk/workspace")
+data.setdefault("projects_ctid", "106")
 data.setdefault("backup_dir", "/var/backups/unsloth-configs")
 data.setdefault("max_backups", 10)
 data.setdefault("ramdisk_max_gb", ${DEFAULT_RAMDISK_MAX_GB})
@@ -267,7 +271,6 @@ PYEOF
   tmp_app="$(mktemp)"
   cat > "$tmp_app" <<'PYEOF'
 #!/usr/bin/env python3
-import glob
 import http.server
 import json
 import os
@@ -277,11 +280,28 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.request
-from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
 CONFIG_PATH = Path("/opt/ramdisk-orchestrator/config.json")
+
+ROLE_META = {
+    "Coding": {
+        "title": "1. Coding",
+        "description": "Modelli orientati a generazione/refactoring codice, debug, patch e test su repository del CT 106 (Projects).",
+        "folder": "/mnt/ramdisk/models/coding",
+    },
+    "System Architect & Ragionamento": {
+        "title": "2. System Architect & Ragionamento",
+        "description": "Modelli per pianificazione architetturale, analisi multi-step, sintesi tecnica e orchestrazione flussi.",
+        "folder": "/mnt/ramdisk/models/architect",
+    },
+    "Embedding & Fast Triage": {
+        "title": "3. Embedding & Fast Triage",
+        "description": "Modelli leggeri/veloci per embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e instradamento rapido.",
+        "folder": "/mnt/ramdisk/models/embedding-triage",
+    },
+}
 
 
 def load_config():
@@ -290,6 +310,8 @@ def load_config():
     cfg.setdefault("listen_port", 8192)
     cfg.setdefault("web_token", "")
     cfg.setdefault("ramdisk_models_dir", "/mnt/ramdisk/models")
+    cfg.setdefault("ramdisk_workspace_dir", "/mnt/ramdisk/workspace")
+    cfg.setdefault("projects_ctid", "106")
     cfg.setdefault("backup_dir", "/var/backups/unsloth-configs")
     cfg.setdefault("max_backups", 10)
     cfg.setdefault("ramdisk_max_gb", 40)
@@ -353,6 +375,8 @@ def get_ramdisk_stats(cfg):
         free_fs_gb = max(0.0, round(max_gb - used_gb, 2))
     return {
         "models_dir": rd_dir,
+        "workspace_dir": cfg.get("ramdisk_workspace_dir", "/mnt/ramdisk/workspace"),
+        "projects_ctid": cfg.get("projects_ctid", "106"),
         "used_gb": used_gb,
         "max_gb": max_gb,
         "total_fs_gb": total_fs_gb,
@@ -369,6 +393,11 @@ def classify_model(model_id):
     return "System Architect & Ragionamento"
 
 
+def role_folder_for(role):
+    meta = ROLE_META.get(role) or ROLE_META["System Architect & Ragionamento"]
+    return meta["folder"]
+
+
 def _scan_cache_dir(cache_path, source_label):
     found = {}
     if not cache_path:
@@ -376,18 +405,52 @@ def _scan_cache_dir(cache_path, source_label):
     p = Path(cache_path)
     if not p.exists():
         return found
-    for entry in sorted(p.iterdir(), key=lambda x: x.name):
-        if entry.name.startswith("models--"):
-            mid = entry.name[len("models--"):].replace("--", "/")
-            sz = get_dir_size_gb(str(entry))
-            found[mid] = {
-                "id": mid,
-                "size_gb": sz,
-                "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
-                "role": classify_model(mid),
-                "source": source_label,
-                "cache_dir": str(entry),
-            }
+    for root, dirs, _ in os.walk(p, followlinks=False):
+        for dname in sorted(dirs):
+            if dname.startswith("models--"):
+                entry = Path(root) / dname
+                mid = dname[len("models--"):].replace("--", "/")
+                role = classify_model(mid)
+                sz = get_dir_size_gb(str(entry))
+                found[mid] = {
+                    "id": mid,
+                    "size_gb": sz,
+                    "vram_est_gb": max(2.0, round(sz * 1.15, 2)),
+                    "role": role,
+                    "role_folder": role_folder_for(role),
+                    "source": source_label,
+                    "cache_dir": str(entry),
+                }
+    return found
+
+
+def _find_model_sources_in_ct(u):
+    cmd = """
+    for base in \
+      /root/.cache/huggingface/hub \
+      /home/*/.cache/huggingface/hub \
+      /opt/unsloth_data/huggingface/hub \
+      /opt/unsloth/models \
+      /var/lib/unsloth
+    do
+      if [ -d "$base" ]; then
+        find "$base" -maxdepth 3 -type d -name "models--*" 2>/dev/null || true
+      fi
+    done
+    """
+    res = _exec_in_ct(u, cmd)
+    if res.returncode != 0:
+        return {}
+    found = {}
+    for line in res.stdout.splitlines():
+        full_dir = line.strip()
+        if not full_dir:
+            continue
+        dname = Path(full_dir).name
+        if dname.startswith("models--"):
+            mid = dname[len("models--"):].replace("--", "/")
+            if mid not in found:
+                found[mid] = full_dir
     return found
 
 
@@ -395,7 +458,7 @@ def discover_models(cfg):
     models_map = {}
     u = cfg["unsloth"]
 
-    # 1. Cache locale RAMDisk
+    # 1. Cache locale RAMDisk (inclusi sottocartelle per tipo)
     models_map.update(_scan_cache_dir(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"), "ramdisk"))
 
     # 2. Cache host / subvol se presente
@@ -403,7 +466,21 @@ def discover_models(cfg):
         if mid not in models_map:
             models_map[mid] = info
 
-    # 3. Endpoint API OpenAI-compatibile se raggiungibile
+    # 3. Modelli presenti dentro il CT (es. 107 Unsloth)
+    for mid, ct_path in _find_model_sources_in_ct(u).items():
+        if mid not in models_map:
+            role = classify_model(mid)
+            models_map[mid] = {
+                "id": mid,
+                "size_gb": 0.0,
+                "vram_est_gb": 4.0,
+                "role": role,
+                "role_folder": role_folder_for(role),
+                "source": "ct_cache",
+                "cache_dir": ct_path,
+            }
+
+    # 4. Endpoint API OpenAI-compatibile se raggiungibile
     ep = u.get("endpoint_url", "").rstrip("/")
     if ep:
         req = urllib.request.Request(f"{ep}/models")
@@ -415,11 +492,13 @@ def discover_models(cfg):
                 for item in data.get("data", []):
                     mid = item.get("id")
                     if mid and mid not in models_map:
+                        role = classify_model(mid)
                         models_map[mid] = {
                             "id": mid,
                             "size_gb": 0.0,
                             "vram_est_gb": 4.0,
-                            "role": classify_model(mid),
+                            "role": role,
+                            "role_folder": role_folder_for(role),
                             "source": "api",
                             "cache_dir": "",
                         }
@@ -449,39 +528,92 @@ def _exec_in_ct(u, command_str):
     return run_cmd(["pct", "exec", ctid, "--", "bash", "-c", command_str])
 
 
+def _remove_path(target: Path):
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+
+
 def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
     u = cfg["unsloth"]
     rd_models = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
     rd_models.mkdir(parents=True, exist_ok=True)
-    host_cache = Path(u.get("hf_cache_host_path", ""))
+    for meta in ROLE_META.values():
+        Path(meta["folder"]).mkdir(parents=True, exist_ok=True)
 
+    host_cache = Path(u.get("hf_cache_host_path", ""))
     logs = []
     copied = []
     removed = []
 
     selected_set = set(selected_models or [])
+    if not selected_set:
+        logs.append("Attenzione: nessun modello selezionato nella WebUI.")
+
+    ct_sources = _find_model_sources_in_ct(u)
+    target_destinations = set()
+
     for mid in selected_set:
         safe_name = "models--" + mid.replace("/", "--")
-        dst = rd_models / safe_name
-        src = host_cache / safe_name if str(host_cache) else None
-        if src and src.exists() and not dst.exists():
-            shutil.copytree(src, dst, symlinks=True)
-            copied.append(mid)
-            logs.append(f"Copiato in RAMDisk: {mid}")
+        role = classify_model(mid)
+        role_dir = Path(role_folder_for(role))
+        role_dir.mkdir(parents=True, exist_ok=True)
+
+        dst = role_dir / safe_name
+        legacy_flat = rd_models / safe_name
+        target_destinations.add(str(dst.resolve()))
+
+        if dst.exists():
+            logs.append(f"Gia presente in RAMDisk ({role_dir}): {mid}")
+            continue
+
+        if legacy_flat.exists():
+            try:
+                shutil.move(str(legacy_flat), str(dst))
+                copied.append(mid)
+                logs.append(f"Spostato in cartella ruolo {role_dir}: {mid}")
+                continue
+            except Exception as exc:
+                logs.append(f"Errore spostamento {mid} in {role_dir}: {exc}")
+
+        src_host = host_cache / safe_name if str(host_cache) else None
+        if src_host and src_host.exists():
+            try:
+                shutil.copytree(src_host, dst, symlinks=True)
+                copied.append(mid)
+                logs.append(f"Copiato da host in {dst}: {mid}")
+            except Exception as exc:
+                logs.append(f"Errore copia da host per {mid}: {exc}")
+        elif mid in ct_sources:
+            ct_src = ct_sources[mid]
+            tmp_stage = Path(tempfile.mkdtemp(prefix="rd_stage_"))
+            ctid = str(u.get("ctid", "107"))
+            staged_target = tmp_stage / safe_name
+            cp_res = run_cmd(["pct", "pull", ctid, ct_src, str(staged_target)])
+            if cp_res.returncode == 0 and staged_target.exists():
+                try:
+                    shutil.move(str(staged_target), str(dst))
+                    copied.append(mid)
+                    logs.append(f"Copiato da CT {ctid} ({ct_src}) in {dst}: {mid}")
+                except Exception as exc:
+                    logs.append(f"Errore spostamento in {dst} per {mid}: {exc}")
+            else:
+                logs.append(f"Impossibile prelevare {ct_src} dal CT {ctid}: {cp_res.stderr.strip() or cp_res.stdout.strip()}")
+            shutil.rmtree(tmp_stage, ignore_errors=True)
         else:
-            logs.append(f"Modello selezionato per RAMDisk: {mid}")
+            logs.append(f"Sorgente non trovata su host ({host_cache}) ne su CT ({u.get('ctid', '107')}) per: {mid}")
 
     if clean_unselected and rd_models.exists():
-        for entry in rd_models.iterdir():
-            if entry.name.startswith("models--"):
-                mid = entry.name[len("models--"):].replace("--", "/")
-                if mid not in selected_set:
-                    if entry.is_symlink() or entry.is_file():
-                        entry.unlink()
-                    else:
-                        shutil.rmtree(entry)
-                    removed.append(mid)
-                    logs.append(f"Rimosso da RAMDisk (non selezionato): {mid}")
+        for root, dirs, _ in os.walk(rd_models, followlinks=False):
+            for dname in list(dirs):
+                if dname.startswith("models--"):
+                    entry = Path(root) / dname
+                    mid = dname[len("models--"):].replace("--", "/")
+                    if str(entry.resolve()) not in target_destinations:
+                        _remove_path(entry)
+                        removed.append(mid)
+                        logs.append(f"Rimosso da RAMDisk (non selezionato): {mid}")
 
     env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
     svc_name = u.get("service_name", "unsloth")
@@ -512,14 +644,14 @@ def clear_ramdisk(cfg):
     rd_models = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
     removed = []
     if rd_models.exists():
-        for entry in rd_models.iterdir():
-            mid = entry.name[len("models--"):].replace("--", "/") if entry.name.startswith("models--") else entry.name
-            if entry.is_symlink() or entry.is_file():
-                entry.unlink()
-            else:
-                shutil.rmtree(entry)
-            removed.append(mid)
-    return {"ok": True, "removed": removed, "logs": [f"Svuotata cache RAMDisk ({len(removed)} elementi rimossi)"]}
+        for root, dirs, _ in os.walk(rd_models, followlinks=False):
+            for dname in list(dirs):
+                if dname.startswith("models--"):
+                    entry = Path(root) / dname
+                    mid = dname[len("models--"):].replace("--", "/")
+                    _remove_path(entry)
+                    removed.append(mid)
+    return {"ok": True, "removed": removed, "logs": [f"Svuotata cache RAMDisk ({len(removed)} modelli rimossi)"]}
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -539,6 +671,8 @@ HTML_PAGE = """<!DOCTYPE html>
     .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 18px; }
     .card { background: #111827; border: 1px solid #334155; padding: 14px 18px; margin-bottom: 16px; }
     .card h3 { margin-top: 0; font-size: 14px; color: #f8fafc; border-bottom: 1px solid #1e293b; padding-bottom: 8px; }
+    .role-desc { font-size: 12px; color: #cbd5e1; margin: 8px 0 6px 0; line-height: 1.4; }
+    .role-folder { font-size: 12px; color: #38bdf8; background: #0f172a; border: 1px solid #1e293b; padding: 5px 8px; margin-bottom: 10px; }
     .model-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid #1e293b; font-size: 13px; }
     .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
     label { font-size: 12px; color: #cbd5e1; display: flex; flex-direction: column; gap: 4px; }
@@ -563,9 +697,24 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <div class="cols">
-    <div class="card"><h3>1. Coding</h3><div id="col-coding"></div></div>
-    <div class="card"><h3>2. System Architect &amp; Ragionamento</h3><div id="col-arch"></div></div>
-    <div class="card"><h3>3. Embedding &amp; Fast Triage</h3><div id="col-embed"></div></div>
+    <div class="card">
+      <h3>1. Coding</h3>
+      <div class="role-desc">Modelli per scrittura codice, patch, test e debug sui progetti del CT 106 (Projects).</div>
+      <div class="role-folder">Folder: <code>/mnt/ramdisk/models/coding</code></div>
+      <div id="col-coding"></div>
+    </div>
+    <div class="card">
+      <h3>2. System Architect &amp; Ragionamento</h3>
+      <div class="role-desc">Modelli per pianificazione architetturale, analisi multi-step e coordinamento flussi/agenti.</div>
+      <div class="role-folder">Folder: <code>/mnt/ramdisk/models/architect</code></div>
+      <div id="col-arch"></div>
+    </div>
+    <div class="card">
+      <h3>3. Embedding &amp; Fast Triage</h3>
+      <div class="role-desc">Modelli leggeri per embedding vettoriali (RAG/Qdrant/SurrealDB), classificazione e routing veloce.</div>
+      <div class="role-folder">Folder: <code>/mnt/ramdisk/models/embedding-triage</code></div>
+      <div id="col-embed"></div>
+    </div>
   </div>
 
   <div class="card">
@@ -655,7 +804,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const data = await res.json();
       const rd = data.ramdisk || {};
       document.getElementById("ramdiskStats").textContent =
-        `RAMDisk Cache: ${rd.used_gb || 0} GB / ${rd.max_gb || 40} GB (Libero FS: ${rd.free_fs_gb || 0} GB)`;
+        `RAMDisk Cache: ${rd.used_gb || 0} GB / ${rd.max_gb || 40} GB (Libero FS: ${rd.free_fs_gb || 0} GB) | Progetti CT: ${rd.projects_ctid || "106"}`;
 
       const u = (data.config && data.config.unsloth) || {};
       document.getElementById("cfgTransport").value = u.transport || "pct";
@@ -779,6 +928,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "config": safe_cfg,
                 "ramdisk": get_ramdisk_stats(cfg),
                 "models": discover_models(cfg),
+                "role_meta": ROLE_META,
             })
             return
         self._send_json(404, {"error": "Not found"})
@@ -812,6 +962,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for k in ["transport", "ctid", "endpoint_url", "config_path_in_ct", "service_name", "hf_cache_host_path", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
                 if k in u_in:
                     u_cfg[k] = u_in[k]
+            if "projects_ctid" in data:
+                cfg["projects_ctid"] = str(data["projects_ctid"])
+            if "ramdisk_workspace_dir" in data:
+                cfg["ramdisk_workspace_dir"] = str(data["ramdisk_workspace_dir"])
             save_config(cfg)
             self._send_json(200, {"ok": True, "logs": ["Configurazione connessione salvata."]})
             return
@@ -875,7 +1029,8 @@ EOF
   fi
   log_restart "Avvio/riallineamento servizio ramdisk-orchestrator.service..."
   systemctl enable --now ramdisk-orchestrator.service >/dev/null 2>&1 || true
-  log_passed "Servizio ramdisk-orchestrator.service attivo."
+  systemctl restart ramdisk-orchestrator.service >/dev/null 2>&1 || true
+  log_passed "Servizio ramdisk-orchestrator.service attivo e riallineato."
 }
 
 get_ct_ip() {
