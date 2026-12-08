@@ -2,7 +2,7 @@
 set -u
 
 # ==============================================================================
-# Proxmox RAMDisk Orchestrator Installer + LXC RAMDisk/SSH Sync & Remove
+# Proxmox RAMDisk Orchestrator Installer + Unsloth RAMDisk & Boot Restore
 # Percorso target: proxmox-ramdisk/install-ramdisk-orchestrator_2.sh
 # ==============================================================================
 
@@ -15,6 +15,9 @@ ORCH_DIR="/opt/ramdisk-orchestrator"
 ORCH_CFG="${ORCH_DIR}/config.json"
 ORCH_APP="${ORCH_DIR}/app.py"
 ORCH_SERVICE="/etc/systemd/system/ramdisk-orchestrator.service"
+RESTORE_HOOK="/usr/local/bin/ramdisk-unsloth-restore.sh"
+RESTORE_SERVICE="/etc/systemd/system/ramdisk-unsloth-restore.service"
+ORIG_ENV_BACKUP="/var/backups/unsloth-configs/unsloth.env.orig"
 
 DEFAULT_WEB_PORT="${WEB_PORT:-8192}"
 DEFAULT_CTID="${TARGET_CTID:-107}"
@@ -23,10 +26,6 @@ DEFAULT_CONFIG_PATH_IN_CT="${CONFIG_PATH_IN_CT:-/opt/unsloth.env}"
 DEFAULT_SERVICE_NAME="${SERVICE_NAME:-unsloth}"
 DEFAULT_RAMDISK_MAX_GB="${RAMDISK_MAX_GB:-40}"
 DEFAULT_GPU_VRAM_MAX_GB="${GPU_VRAM_MAX_GB:-16}"
-DEFAULT_HERMES_CTID="${HERMES_CTID:-105}"
-DEFAULT_HERMES_ENDPOINT="${HERMES_ENDPOINT:-http://192.168.1.217:8888/v1}"
-DEFAULT_HERMES_CONFIG_PATH="${HERMES_CONFIG_PATH:-/opt/hermes/config.env}"
-DEFAULT_HERMES_SERVICE="${HERMES_SERVICE:-hermes}"
 
 # ------------------------------------------------------------------------------
 # Palette colori richiesta:
@@ -166,8 +165,12 @@ uninstall_orchestrator_and_ramdisk() {
     log_absent "Unit ramdisk-orchestrator.service non presente."
   fi
 
-  step_main "Rimozione unit e file orchestratore"
-  rm -f "$ORCH_SERVICE"
+  if systemctl list-unit-files | grep -q '^ramdisk-unsloth-restore.service'; then
+    systemctl disable ramdisk-unsloth-restore.service >/dev/null 2>&1 || true
+  fi
+
+  step_main "Rimozione unit, hook e file orchestratore"
+  rm -f "$ORCH_SERVICE" "$RESTORE_SERVICE" "$RESTORE_HOOK"
   systemctl daemon-reload >/dev/null 2>&1 || true
   dbg "Ricaricato daemon systemd"
 
@@ -204,15 +207,72 @@ for arg in "$@"; do
     --help|-h)
       tui_line "Uso: $0 [--remove]"
       step_main "Opzioni disponibili"
-      step_sub "(nessun argomento) : Installa/aggiorna RAMDisk Orchestrator e configura i container LXC"
-      step_sub "--remove           : Rimuove il servizio, spegne i CT, rimuove il mountpoint da /etc/pve/lxc/ e li riavvia"
+      step_sub "(nessun argomento) : Installa/aggiorna RAMDisk Orchestrator per Unsloth"
+      step_sub "--remove           : Rimuove servizio, hook, mountpoint LXC e RAMDisk"
       exit 0
       ;;
   esac
 done
 
+ensure_boot_restore_hook() {
+  step_main "Configurazione ripristino automatico configurazione Unsloth al riavvio host"
+  mkdir -p "$(dirname "$ORIG_ENV_BACKUP")" "$(dirname "$RESTORE_HOOK")"
+
+  cat > "$RESTORE_HOOK" <<'EOF'
+#!/usr/bin/env bash
+set -u
+
+CFG_FILE="/opt/ramdisk-orchestrator/config.json"
+ORIG_BACKUP="/var/backups/unsloth-configs/unsloth.env.orig"
+RD_MODELS="/mnt/ramdisk/models"
+
+[ -f "$CFG_FILE" ] || exit 0
+
+CTID="$(python3 -c "import json; d=json.load(open('${CFG_FILE}')); print(d.get('unsloth',{}).get('ctid','107'))" 2>/dev/null || echo "107")"
+ENV_PATH="$(python3 -c "import json; d=json.load(open('${CFG_FILE}')); print(d.get('unsloth',{}).get('config_path_in_ct','/opt/unsloth.env'))" 2>/dev/null || echo "/opt/unsloth.env")"
+SVC_NAME="$(python3 -c "import json; d=json.load(open('${CFG_FILE}')); print(d.get('unsloth',{}).get('service_name','unsloth'))" 2>/dev/null || echo "unsloth")"
+
+if [ -d "$RD_MODELS" ]; then
+  find "$RD_MODELS" -mindepth 1 -maxdepth 3 \( -name "models--*" -o -iname "*.gguf" -o -iname "*.safetensors" \) -exec rm -rf {} + 2>/dev/null || true
+fi
+
+if pct status "$CTID" 2>/dev/null | grep -q "running"; then
+  if [ -f "$ORIG_BACKUP" ]; then
+    pct push "$CTID" "$ORIG_BACKUP" "$ENV_PATH" >/dev/null 2>&1 || true
+  else
+    pct exec "$CTID" -- bash -c "
+      [ -f '${ENV_PATH}' ] || exit 0
+      grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' '${ENV_PATH}' > '${ENV_PATH}.tmp' || true
+      { cat '${ENV_PATH}.tmp'; echo 'HF_HUB_CACHE=/opt/unsloth_data/huggingface/hub'; echo 'RAMDISK_ACTIVE=0'; } > '${ENV_PATH}'
+      rm -f '${ENV_PATH}.tmp'
+    " >/dev/null 2>&1 || true
+  fi
+  pct exec "$CTID" -- bash -c "(systemctl restart '${SVC_NAME}' 2>/dev/null || service '${SVC_NAME}' restart 2>/dev/null || true)" >/dev/null 2>&1 || true
+fi
+EOF
+  chmod 755 "$RESTORE_HOOK"
+
+  cat > "$RESTORE_SERVICE" <<EOF
+[Unit]
+Description=Restore Original Unsloth Config and Clear Volatile RAMDisk on Proxmox Boot
+After=local-fs.target mnt-ramdisk.mount
+Before=ramdisk-orchestrator.service
+
+[Service]
+Type=oneshot
+ExecStart=${RESTORE_HOOK}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable ramdisk-unsloth-restore.service >/dev/null 2>&1 || true
+  step_sub "Abilitato ${RESTORE_SERVICE}"
+}
+
 ensure_orchestrator_files() {
-  step_main "Preparazione directory e file di RAMDisk Orchestrator"
+  step_main "Preparazione directory e file di RAMDisk Orchestrator (Unsloth)"
   mkdir -p "$ORCH_DIR" /mnt/ramdisk/models /mnt/ramdisk/workspace /mnt/ramdisk/config /var/backups/unsloth-configs
   dbg "Directory verificate: $ORCH_DIR, /mnt/ramdisk/models, /mnt/ramdisk/workspace, /mnt/ramdisk/config, /var/backups/unsloth-configs"
   sleep 1
@@ -252,31 +312,19 @@ ensure_orchestrator_files() {
     "ssh_host": "",
     "ssh_port": 22,
     "ssh_password": ""
-  },
-  "hermes": {
-    "transport": "pct",
-    "ctid": "${DEFAULT_HERMES_CTID}",
-    "endpoint_url": "${DEFAULT_HERMES_ENDPOINT}",
-    "api_token": "",
-    "config_path_in_ct": "${DEFAULT_HERMES_CONFIG_PATH}",
-    "service_name": "${DEFAULT_HERMES_SERVICE}",
-    "ssh_user": "root",
-    "ssh_host": "",
-    "ssh_port": 22,
-    "ssh_password": ""
   }
 }
 EOF
     chmod 600 "$ORCH_CFG"
     step_sub "Creato $ORCH_CFG con token generato"
   else
-    step_sub "Preservato $ORCH_CFG esistente e allineate chiavi predefinite"
-    dbg "Aggiornamento chiavi mancanti (incluso hermes e ramdisk_config_dir) tramite python3 su $ORCH_CFG"
+    step_sub "Preservato $ORCH_CFG esistente e rimossa eventuale sezione hermes"
     python3 - <<PYEOF
 import json
 path = "${ORCH_CFG}"
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
+data.pop("hermes", None)
 data.setdefault("listen_host", "0.0.0.0")
 data.setdefault("listen_port", ${DEFAULT_WEB_PORT})
 data.setdefault("ramdisk_models_dir", "/mnt/ramdisk/models")
@@ -300,18 +348,6 @@ u.setdefault("ssh_user", "root")
 u.setdefault("ssh_host", "")
 u.setdefault("ssh_port", 22)
 u.setdefault("ssh_password", "")
-
-h = data.setdefault("hermes", {})
-h.setdefault("transport", "pct")
-h.setdefault("ctid", "${DEFAULT_HERMES_CTID}")
-h.setdefault("endpoint_url", "${DEFAULT_HERMES_ENDPOINT}")
-h.setdefault("api_token", "")
-h.setdefault("config_path_in_ct", "${DEFAULT_HERMES_CONFIG_PATH}")
-h.setdefault("service_name", "${DEFAULT_HERMES_SERVICE}")
-h.setdefault("ssh_user", "root")
-h.setdefault("ssh_host", "")
-h.setdefault("ssh_port", 22)
-h.setdefault("ssh_password", "")
 
 with open(path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
@@ -338,6 +374,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 CONFIG_PATH = Path("/opt/ramdisk-orchestrator/config.json")
+ORIG_BACKUP_PATH = Path("/var/backups/unsloth-configs/unsloth.env.orig")
 
 ROLE_META = {
     "Coding": {
@@ -360,6 +397,7 @@ ROLE_META = {
 
 def load_config():
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg.pop("hermes", None)
     cfg.setdefault("listen_host", "0.0.0.0")
     cfg.setdefault("listen_port", 8192)
     cfg.setdefault("web_token", "")
@@ -385,22 +423,11 @@ def load_config():
     u.setdefault("ssh_port", 22)
     u.setdefault("ssh_password", "")
 
-    h = cfg.setdefault("hermes", {})
-    h.setdefault("transport", "pct")
-    h.setdefault("ctid", "105")
-    h.setdefault("endpoint_url", "http://192.168.1.217:8888/v1")
-    h.setdefault("api_token", "")
-    h.setdefault("config_path_in_ct", "/opt/hermes/config.env")
-    h.setdefault("service_name", "hermes")
-    h.setdefault("ssh_user", "root")
-    h.setdefault("ssh_host", "")
-    h.setdefault("ssh_port", 22)
-    h.setdefault("ssh_password", "")
-
     return cfg
 
 
 def save_config(cfg):
+    cfg.pop("hermes", None)
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     os.chmod(CONFIG_PATH, 0o600)
     sync_ramdisk_config_files(cfg)
@@ -409,6 +436,10 @@ def save_config(cfg):
 def sync_ramdisk_config_files(cfg):
     cfg_dir = Path(cfg.get("ramdisk_config_dir", "/mnt/ramdisk/config"))
     cfg_dir.mkdir(parents=True, exist_ok=True)
+    for stale in ("hermes.json",):
+        stale_fp = cfg_dir / stale
+        if stale_fp.exists():
+            stale_fp.unlink()
     unsloth_export = {
         "transport": cfg["unsloth"].get("transport", "pct"),
         "ctid": cfg["unsloth"].get("ctid", "107"),
@@ -420,18 +451,7 @@ def sync_ramdisk_config_files(cfg):
         "ssh_host": cfg["unsloth"].get("ssh_host", ""),
         "ssh_port": cfg["unsloth"].get("ssh_port", 22),
     }
-    hermes_export = {
-        "transport": cfg["hermes"].get("transport", "pct"),
-        "ctid": cfg["hermes"].get("ctid", "105"),
-        "endpoint_url": cfg["hermes"].get("endpoint_url", ""),
-        "config_path_in_ct": cfg["hermes"].get("config_path_in_ct", "/opt/hermes/config.env"),
-        "service_name": cfg["hermes"].get("service_name", "hermes"),
-        "ssh_user": cfg["hermes"].get("ssh_user", "root"),
-        "ssh_host": cfg["hermes"].get("ssh_host", ""),
-        "ssh_port": cfg["hermes"].get("ssh_port", 22),
-    }
     (cfg_dir / "unsloth.json").write_text(json.dumps(unsloth_export, indent=2), encoding="utf-8")
-    (cfg_dir / "hermes.json").write_text(json.dumps(hermes_export, indent=2), encoding="utf-8")
 
 
 def run_cmd(cmd):
@@ -520,11 +540,6 @@ def get_dir_size_bytes(path_str, ct_rootfs=None):
 
     _walk(p)
     return total_bytes
-
-
-def get_dir_size_gb(path_str, ct_rootfs=None):
-    b = get_dir_size_bytes(path_str, ct_rootfs=ct_rootfs)
-    return round(b / (1024 ** 3), 4)
 
 
 def get_ramdisk_stats(cfg):
@@ -688,6 +703,26 @@ def _scan_host_loose_models(cache_path, source_label, ct_rootfs=None):
     return found
 
 
+def _exec_in_ct(u, command_str):
+    transport = u.get("transport", "pct")
+    if transport == "ssh" and u.get("ssh_host"):
+        ssh_host = u["ssh_host"]
+        ssh_user = u.get("ssh_user", "root")
+        ssh_port = str(u.get("ssh_port", 22))
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "ConnectTimeout=5",
+            "-p", ssh_port,
+            f"{ssh_user}@{ssh_host}",
+            command_str,
+        ]
+        return run_cmd(cmd)
+    ctid = str(u.get("ctid", "107"))
+    return run_cmd(["pct", "exec", ctid, "--", "bash", "-c", command_str])
+
+
 def _find_model_sources_in_ct(u):
     cmd = r"""
     for base in \
@@ -801,24 +836,54 @@ def discover_models(cfg):
     return sorted(models_map.values(), key=lambda x: x["id"].lower())
 
 
-def _exec_in_ct(u, command_str):
-    transport = u.get("transport", "pct")
-    if transport == "ssh" and u.get("ssh_host"):
-        ssh_host = u["ssh_host"]
-        ssh_user = u.get("ssh_user", "root")
-        ssh_port = str(u.get("ssh_port", 22))
-        cmd = [
-            "ssh",
-            "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "ConnectTimeout=5",
-            "-p", ssh_port,
-            f"{ssh_user}@{ssh_host}",
-            command_str,
-        ]
-        return run_cmd(cmd)
+def _backup_original_unsloth_env(u, logs):
+    env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
+    ORIG_BACKUP_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if ORIG_BACKUP_PATH.exists():
+        return
     ctid = str(u.get("ctid", "107"))
-    return run_cmd(["pct", "exec", ctid, "--", "bash", "-c", command_str])
+    pull_res = run_cmd(["pct", "pull", ctid, env_path, str(ORIG_BACKUP_PATH)])
+    if pull_res.returncode == 0 and ORIG_BACKUP_PATH.exists():
+        content = ORIG_BACKUP_PATH.read_text(encoding="utf-8", errors="ignore")
+        cleaned = "\n".join(
+            ln for ln in content.splitlines()
+            if not re.match(r"^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=", ln)
+        )
+        if "HF_HUB_CACHE=" not in cleaned:
+            cleaned = (cleaned + "\n" if cleaned else "") + "HF_HUB_CACHE=/opt/unsloth_data/huggingface/hub"
+        cleaned += "\nRAMDISK_ACTIVE=0\n"
+        ORIG_BACKUP_PATH.write_text(cleaned, encoding="utf-8")
+        logs.append(f"Salvato backup configurazione originale Unsloth in {ORIG_BACKUP_PATH}")
+
+
+def _restore_original_unsloth_env(u, logs):
+    env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
+    svc_name = u.get("service_name", "unsloth")
+    ctid = str(u.get("ctid", "107"))
+    restored = False
+    if ORIG_BACKUP_PATH.exists() and u.get("transport", "pct") == "pct":
+        push_res = run_cmd(["pct", "push", ctid, str(ORIG_BACKUP_PATH), env_path])
+        if push_res.returncode == 0:
+            restored = True
+            logs.append(f"Ripristinata configurazione originale da {ORIG_BACKUP_PATH} in {env_path}")
+
+    if not restored:
+        cmd = (
+            f"mkdir -p \"$(dirname '{env_path}')\" && "
+            f"touch '{env_path}' && "
+            f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' '{env_path}' > '{env_path}.tmp' || true; "
+            f"{{ cat '{env_path}.tmp'; echo 'HF_HUB_CACHE=/opt/unsloth_data/huggingface/hub'; echo 'RAMDISK_ACTIVE=0'; }} > '{env_path}' && "
+            f"rm -f '{env_path}.tmp'"
+        )
+        res = _exec_in_ct(u, cmd)
+        if res.returncode == 0:
+            logs.append(f"Ripristinati parametri locali predefiniti in {env_path} (RAMDISK_ACTIVE=0)")
+        else:
+            logs.append(f"Avviso ripristino {env_path}: {res.stderr.strip() or res.stdout.strip()}")
+
+    rst_res = _exec_in_ct(u, f"(systemctl restart '{svc_name}' 2>/dev/null || service '{svc_name}' restart 2>/dev/null || true)")
+    if rst_res.returncode == 0:
+        logs.append(f"Riavviato servizio {svc_name} con configurazione originale")
 
 
 def test_connection_and_paths(u, label="unsloth"):
@@ -894,6 +959,8 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
     logs = []
     copied = []
     removed = []
+
+    _backup_original_unsloth_env(u, logs)
 
     selected_set = set(selected_models or [])
     if not selected_set:
@@ -1008,6 +1075,7 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
 def clear_ramdisk(cfg):
     rd_models = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
     removed = []
+    logs = []
     if rd_models.exists():
         for root, dirs, files in os.walk(rd_models, followlinks=False):
             for dname in list(dirs):
@@ -1021,7 +1089,9 @@ def clear_ramdisk(cfg):
                     fp = Path(root) / fname
                     _remove_path(fp)
                     removed.append(fp.stem)
-    return {"ok": True, "removed": removed, "logs": [f"Svuotata cache RAMDisk ({len(removed)} modelli rimossi)"]}
+    logs.append(f"Scaricata RAMDisk ({len(removed)} modelli rimossi)")
+    _restore_original_unsloth_env(cfg.get("unsloth", {}), logs)
+    return {"ok": True, "removed": removed, "logs": logs}
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -1076,8 +1146,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <label style="flex-direction:row;align-items:center;gap:6px;font-size:12px;">
         <input type="checkbox" id="cleanUnselected" checked style="width:auto;" /> Pulisci non selezionati
       </label>
-      <button id="startBtn">Avvia / Applica RAMDisk</button>
-      <button id="clearBtn" class="danger">Svuota RAMDisk</button>
+      <button id="startBtn">Carica RAMDisk</button>
+      <button id="clearBtn" class="danger">Scarica RAM</button>
       <button id="refreshBtn" class="secondary">Aggiorna</button>
     </div>
   </div>
@@ -1126,7 +1196,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <h3>Autenticazione &amp; Connessioni</h3>
+    <h3>Autenticazione &amp; Connessione Unsloth</h3>
     <div class="role-folder">Configurazione persistente: <code>/opt/ramdisk-orchestrator/config.json</code> | Export RAMDisk: <code>/mnt/ramdisk/config</code></div>
     <div class="grid-cfg">
       <label>Token WebUI <input id="cfgWebToken" type="text" placeholder="incolla token da config.json" /></label>
@@ -1150,21 +1220,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <label>File nel CT <input id="cfgPathInCt" /></label>
       <label>Servizio <input id="cfgService" /></label>
       <label>Cache Host <input id="cfgCacheHost" /></label>
-    </div>
-
-    <div class="sub-title">Hermes (Agente)</div>
-    <div class="grid-cfg">
-      <label>Trasporto Hermes
-        <select id="cfgHermesTransport">
-          <option value="pct">pct</option>
-          <option value="ssh">ssh</option>
-        </select>
-      </label>
-      <label>Hermes CTID <input id="cfgHermesCtid" /></label>
-      <label>Hermes SSH Host <input id="cfgHermesSshHost" placeholder="opzionale per pct" /></label>
-      <label>Hermes Endpoint <input id="cfgHermesEndpoint" /></label>
-      <label>File Hermes nel CT <input id="cfgHermesPathInCt" /></label>
-      <label>Servizio Hermes <input id="cfgHermesService" /></label>
     </div>
 
     <div class="actions-cfg">
@@ -1202,7 +1257,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function appendLog(lines) {
       const box = document.getElementById("logBox");
       const arr = Array.isArray(lines) ? lines : [String(lines)];
-      box.textContent += "\n" + arr.join("\n");
+      box.textContent += "\\n" + arr.join("\\n");
       box.scrollTop = box.scrollHeight;
     }
 
@@ -1351,7 +1406,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       const cfg = data.config || {};
       const u = cfg.unsloth || {};
-      const h = cfg.hermes || {};
 
       if (cfg.web_token) {
         document.getElementById("cfgWebToken").value = cfg.web_token;
@@ -1369,13 +1423,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById("cfgPathInCt").value = u.config_path_in_ct || "/opt/unsloth.env";
       document.getElementById("cfgService").value = u.service_name || "unsloth";
       document.getElementById("cfgCacheHost").value = u.hf_cache_host_path || "";
-
-      document.getElementById("cfgHermesTransport").value = h.transport || "pct";
-      document.getElementById("cfgHermesCtid").value = h.ctid || "105";
-      document.getElementById("cfgHermesSshHost").value = h.ssh_host || "";
-      document.getElementById("cfgHermesEndpoint").value = h.endpoint_url || "";
-      document.getElementById("cfgHermesPathInCt").value = h.config_path_in_ct || "/opt/hermes/config.env";
-      document.getElementById("cfgHermesService").value = h.service_name || "hermes";
 
       currentModels = data.models || [];
       if (checkedIds.size === 0) {
@@ -1436,14 +1483,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
           config_path_in_ct: document.getElementById("cfgPathInCt").value.trim(),
           service_name: document.getElementById("cfgService").value.trim(),
           hf_cache_host_path: document.getElementById("cfgCacheHost").value.trim()
-        },
-        hermes: {
-          transport: document.getElementById("cfgHermesTransport").value,
-          ctid: document.getElementById("cfgHermesCtid").value.trim(),
-          ssh_host: document.getElementById("cfgHermesSshHost").value.trim(),
-          endpoint_url: document.getElementById("cfgHermesEndpoint").value.trim(),
-          config_path_in_ct: document.getElementById("cfgHermesPathInCt").value.trim(),
-          service_name: document.getElementById("cfgHermesService").value.trim()
         }
       };
       if (tokVal) {
@@ -1580,17 +1619,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if k in u_in:
                     u_tmp[k] = u_in[k]
             res_u = test_connection_and_paths(u_tmp, label="unsloth")
-
-            h_in = data.get("hermes", {})
-            h_tmp = dict(cfg.get("hermes", {}))
-            for k in ["transport", "ctid", "endpoint_url", "config_path_in_ct", "service_name", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
-                if k in h_in:
-                    h_tmp[k] = h_in[k]
-            res_h = test_connection_and_paths(h_tmp, label="hermes")
-
             self._send_json(200, {
-                "ok": bool(res_u["ok"] and res_h["ok"]),
-                "logs": res_u["logs"] + res_h["logs"],
+                "ok": bool(res_u["ok"]),
+                "logs": res_u["logs"],
             })
             return
 
@@ -1600,12 +1631,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for k in ["transport", "ctid", "endpoint_url", "api_token", "config_path_in_ct", "service_name", "hf_cache_host_path", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
                 if k in u_in:
                     u_cfg[k] = u_in[k]
-
-            h_in = data.get("hermes", {})
-            h_cfg = cfg.setdefault("hermes", {})
-            for k in ["transport", "ctid", "endpoint_url", "api_token", "config_path_in_ct", "service_name", "ssh_user", "ssh_host", "ssh_port", "ssh_password"]:
-                if k in h_in:
-                    h_cfg[k] = h_in[k]
 
             if "web_token" in data and str(data["web_token"]).strip():
                 cfg["web_token"] = str(data["web_token"]).strip()
@@ -1625,7 +1650,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "ok": True,
                 "logs": [
                     f"Configurazione salvata in {CONFIG_PATH}.",
-                    f"Esportati unsloth.json e hermes.json in {cfg.get('ramdisk_config_dir', '/mnt/ramdisk/config')}.",
+                    f"Esportato unsloth.json in {cfg.get('ramdisk_config_dir', '/mnt/ramdisk/config')}.",
                 ],
             })
             return
@@ -1661,7 +1686,7 @@ PYEOF
   cat > "$tmp_svc" <<EOF
 [Unit]
 Description=Proxmox RAMDisk Orchestrator WebUI & API
-After=network.target mnt-ramdisk.mount
+After=network.target mnt-ramdisk.mount ramdisk-unsloth-restore.service
 Wants=mnt-ramdisk.mount
 
 [Service]
@@ -1683,6 +1708,8 @@ EOF
     rm -f "$tmp_svc"
     step_sub "$ORCH_SERVICE gia aggiornato"
   fi
+
+  ensure_boot_restore_hook
 
   if [[ "$svc_changed" -eq 1 ]]; then
     systemctl daemon-reload
