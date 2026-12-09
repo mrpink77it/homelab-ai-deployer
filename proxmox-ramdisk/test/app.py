@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 import re
+import shlex
 import shutil
 import socketserver
 import subprocess
@@ -56,7 +57,10 @@ def load_config():
     u.setdefault("api_token", "")
     u.setdefault("config_path_in_ct", "/opt/unsloth.env")
     u.setdefault("service_name", "unsloth")
-    u.setdefault("hf_cache_host_path", f"/rpool/data/subvol-{u.get('ctid', '107')}-disk-0/opt/unsloth_data/huggingface/hub")
+    u.setdefault(
+        "hf_cache_host_path",
+        f"/rpool/data/subvol-{u.get('ctid', '107')}-disk-0/opt/unsloth_data/huggingface/hub",
+    )
     u.setdefault("ssh_user", "root")
     u.setdefault("ssh_host", "")
     u.setdefault("ssh_port", 22)
@@ -107,11 +111,39 @@ def _detect_ct_rootfs(path_obj: Path):
     return None
 
 
-def _resolve_target_stat(fp: Path, ct_rootfs=None):
+def _get_ct_rootfs_on_host(ctid: str, hint_path: str = ""):
+    if hint_path:
+        inferred = _detect_ct_rootfs(Path(hint_path))
+        if inferred and inferred.exists():
+            return inferred
+    for candidate in (
+        Path(f"/rpool/data/subvol-{ctid}-disk-0"),
+        Path(f"/var/lib/lxc/{ctid}/rootfs"),
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _map_ct_path_to_host(ct_path: str, ctid: str, hint_path: str = ""):
+    if not ct_path or not ct_path.startswith("/"):
+        return None
+    rootfs = _get_ct_rootfs_on_host(ctid, hint_path=hint_path)
+    if rootfs is None:
+        return None
+    mapped = rootfs / ct_path.lstrip("/")
+    return mapped if mapped.exists() else None
+
+
+def _resolve_target_path(fp: Path, ct_rootfs=None):
+    """Risolve un file o symlink (inclusi link assoluti interni al rootfs del CT) al Path reale sull'host."""
     try:
-        return os.stat(fp, follow_symlinks=True)
+        resolved = Path(os.path.realpath(fp))
+        if resolved.exists():
+            return resolved
     except OSError:
         pass
+
     if os.path.islink(fp):
         try:
             raw_link = os.readlink(fp)
@@ -123,12 +155,22 @@ def _resolve_target_stat(fp: Path, ct_rootfs=None):
                 if inferred is not None and inferred not in roots:
                     roots.append(inferred)
                 for root_base in roots:
-                    candidate = root_base / raw_link.lstrip("/")
+                    candidate = Path(os.path.realpath(root_base / raw_link.lstrip("/")))
                     if candidate.exists():
-                        return os.stat(candidate, follow_symlinks=True)
+                        return candidate
         except OSError:
             pass
     return None
+
+
+def _resolve_target_stat(fp: Path, ct_rootfs=None):
+    target = _resolve_target_path(fp, ct_rootfs=ct_rootfs)
+    if target is None:
+        return None
+    try:
+        return os.stat(target, follow_symlinks=True)
+    except OSError:
+        return None
 
 
 def get_dir_size_bytes(path_str, ct_rootfs=None):
@@ -232,8 +274,7 @@ def detect_kind(model_id, cache_dir=""):
 
 
 def role_folder_for(role):
-    meta = ROLE_META.get(role) or ROLE_META["System Architect & Ragionamento"]
-    return meta["folder"]
+    return "/mnt/ramdisk/models"
 
 
 def _norm_key(name):
@@ -271,8 +312,8 @@ def _merge_or_add_model(models_map, candidate):
     if len(mid) > len(existing_key) and "/" in mid:
         models_map.pop(existing_key)
         candidate["size_bytes"] = ex.get("size_bytes", 0)
-        candidate["size_gb"] = ex["size_gb"]
-        candidate["vram_est_gb"] = ex["vram_est_gb"]
+        candidate["size_gb"] = ex.get("size_gb", 0)
+        candidate["vram_est_gb"] = ex.get("vram_est_gb", 0)
         candidate["quant"] = detect_quant(mid)
         candidate["kind"] = detect_kind(mid, candidate.get("cache_dir", ""))
         models_map[mid] = candidate
@@ -301,7 +342,7 @@ def _scan_cache_dir(cache_path, source_label, ct_rootfs=None):
                     "size_gb": sz,
                     "vram_est_gb": max(0.5, round(sz * 1.15, 2)),
                     "role": role,
-                    "role_folder": role_folder_for(role),
+                    "role_folder": "/mnt/ramdisk/models",
                     "source": source_label,
                     "cache_dir": str(entry),
                 })
@@ -335,7 +376,7 @@ def _scan_host_loose_models(cache_path, source_label, ct_rootfs=None):
                     "size_gb": sz,
                     "vram_est_gb": max(0.5, round(sz * 1.15, 2)),
                     "role": role,
-                    "role_folder": role_folder_for(role),
+                    "role_folder": "/mnt/ramdisk/models",
                     "source": source_label,
                     "cache_dir": str(fp),
                 })
@@ -419,8 +460,7 @@ def discover_models(cfg):
     rd_dir = cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models")
     host_dir = u.get("hf_cache_host_path", "")
     ctid = str(u.get("ctid", "107"))
-    default_rootfs = Path(f"/rpool/data/subvol-{ctid}-disk-0")
-    ct_rootfs = default_rootfs if default_rootfs.exists() else _detect_ct_rootfs(Path(host_dir))
+    ct_rootfs = _get_ct_rootfs_on_host(ctid, hint_path=host_dir)
 
     for item in _scan_cache_dir(rd_dir, "ramdisk", ct_rootfs=ct_rootfs):
         _merge_or_add_model(models_map, item)
@@ -442,7 +482,7 @@ def discover_models(cfg):
             "size_gb": sz,
             "vram_est_gb": max(0.5, round(sz * 1.15, 2)) if sz > 0 else 4.0,
             "role": role,
-            "role_folder": role_folder_for(role),
+            "role_folder": "/mnt/ramdisk/models",
             "source": "ct_cache",
             "cache_dir": meta.get("path", ""),
         })
@@ -465,7 +505,7 @@ def discover_models(cfg):
                             "size_gb": 0.0,
                             "vram_est_gb": 4.0,
                             "role": role,
-                            "role_folder": role_folder_for(role),
+                            "role_folder": "/mnt/ramdisk/models",
                             "source": "api",
                             "cache_dir": "",
                         })
@@ -507,12 +547,13 @@ def _restore_original_unsloth_env(u, logs):
             logs.append(f"Ripristinata configurazione originale da {ORIG_BACKUP_PATH} in {env_path}")
 
     if not restored:
+        q_env = shlex.quote(env_path)
         cmd = (
-            f"mkdir -p \"$(dirname '{env_path}')\" && "
-            f"touch '{env_path}' && "
-            f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' '{env_path}' > '{env_path}.tmp' || true; "
-            f"{{ cat '{env_path}.tmp'; echo 'HF_HUB_CACHE=/opt/unsloth_data/huggingface/hub'; echo 'RAMDISK_ACTIVE=0'; }} > '{env_path}' && "
-            f"rm -f '{env_path}.tmp'"
+            f"mkdir -p \"$(dirname {q_env})\" && "
+            f"touch {q_env} && "
+            f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' {q_env} > {q_env}.tmp || true; "
+            f"{{ cat {q_env}.tmp; echo 'HF_HUB_CACHE=/opt/unsloth_data/huggingface/hub'; echo 'RAMDISK_ACTIVE=0'; }} > {q_env} && "
+            f"rm -f {q_env}.tmp"
         )
         res = _exec_in_ct(u, cmd)
         if res.returncode == 0:
@@ -520,7 +561,10 @@ def _restore_original_unsloth_env(u, logs):
         else:
             logs.append(f"Avviso ripristino {env_path}: {res.stderr.strip() or res.stdout.strip()}")
 
-    rst_res = _exec_in_ct(u, f"(systemctl restart '{svc_name}' 2>/dev/null || service '{svc_name}' restart 2>/dev/null || true)")
+    rst_res = _exec_in_ct(
+        u,
+        f"(systemctl restart {shlex.quote(svc_name)} 2>/dev/null || service {shlex.quote(svc_name)} restart 2>/dev/null || true)",
+    )
     if rst_res.returncode == 0:
         logs.append(f"Riavviato servizio {svc_name} con configurazione originale")
 
@@ -546,7 +590,10 @@ def test_connection_and_paths(u, label="unsloth"):
             logs.append(f"[ERR] [{label}] Trasporto SSH selezionato ma SSH Host e vuoto.")
             ok = False
         else:
-            res = _exec_in_ct(u, f"echo CONN_OK; ls -la '{env_path}' 2>/dev/null || true; systemctl is-active '{svc_name}' 2>/dev/null || true")
+            res = _exec_in_ct(
+                u,
+                f"echo CONN_OK; ls -la {shlex.quote(env_path)} 2>/dev/null || true; systemctl is-active {shlex.quote(svc_name)} 2>/dev/null || true",
+            )
             if res.returncode == 0:
                 logs.append(f"[OK] [{label}] Connessione SSH riuscita verso {u.get('ssh_user','root')}@{u.get('ssh_host')}:{u.get('ssh_port',22)}")
             else:
@@ -556,7 +603,10 @@ def test_connection_and_paths(u, label="unsloth"):
         st_res = run_cmd(["pct", "status", ctid])
         if st_res.returncode == 0 and "running" in st_res.stdout:
             logs.append(f"[OK] [{label}] Container LXC {ctid} in esecuzione ({st_res.stdout.strip()})")
-            ex_res = _exec_in_ct(u, f"df -h /mnt/ramdisk 2>/dev/null || true; systemctl is-active '{svc_name}' 2>/dev/null || service '{svc_name}' status 2>/dev/null | head -n1 || true")
+            ex_res = _exec_in_ct(
+                u,
+                f"df -h /mnt/ramdisk 2>/dev/null || true; systemctl is-active {shlex.quote(svc_name)} 2>/dev/null || service {shlex.quote(svc_name)} status 2>/dev/null | head -n1 || true",
+            )
             if ex_res.returncode == 0 and ex_res.stdout.strip():
                 for ln in ex_res.stdout.strip().splitlines():
                     logs.append(f"[CT {ctid}] {ln}")
@@ -586,16 +636,103 @@ def _remove_path(target: Path):
         shutil.rmtree(target)
 
 
+def _flatten_role_subdirs(rd_models: Path, logs):
+    if not rd_models.exists():
+        return
+    for child in list(rd_models.iterdir()):
+        if not child.is_dir() or child.is_symlink() or child.name.startswith("models--"):
+            continue
+        for item in list(child.iterdir()):
+            dst = rd_models / item.name
+            if dst.exists():
+                _remove_path(item)
+            else:
+                shutil.move(str(item), str(dst))
+        shutil.rmtree(child, ignore_errors=True)
+        logs.append(f"Appiattita sottocartella {child.name} in {rd_models}")
+
+
+def _has_broken_symlinks(path_obj: Path) -> bool:
+    if not path_obj.exists() and not os.path.islink(path_obj):
+        return True
+    if os.path.islink(path_obj) and not path_obj.exists():
+        return True
+    if path_obj.is_dir():
+        for root, dirs, files in os.walk(path_obj, followlinks=False):
+            for name in dirs + files:
+                p = Path(root) / name
+                if os.path.islink(p) and not p.exists():
+                    return True
+    return False
+
+
+def _copy_model_fully_to_ramdisk(src: Path, dst: Path, ct_rootfs=None):
+    """
+    Copia fisicamente il modello in RAMDisk risolvendo ogni symlink al file reale
+    e mantenendo i symlink interni di snapshots/ verso i blobs locali in RAMDisk
+    senza duplicare i pesi.
+    """
+    if ct_rootfs is None:
+        ct_rootfs = _detect_ct_rootfs(src)
+
+    real_src = _resolve_target_path(src, ct_rootfs=ct_rootfs)
+    if real_src is None or not real_src.exists():
+        raise FileNotFoundError(f"Sorgente non trovata o link rotto: {src}")
+
+    if real_src.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(real_src, dst)
+        shutil.copystat(real_src, dst)
+        return
+
+    dst.mkdir(parents=True, exist_ok=True)
+    copied_by_real_target = {}
+
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel_root = Path(root).relative_to(src)
+        target_dir = dst / rel_root
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        for dname in list(dirs):
+            s_dir = Path(root) / dname
+            if os.path.islink(s_dir):
+                r_dir = _resolve_target_path(s_dir, ct_rootfs=ct_rootfs)
+                if r_dir and r_dir.is_dir():
+                    _copy_model_fully_to_ramdisk(r_dir, target_dir / dname, ct_rootfs=ct_rootfs)
+                dirs.remove(dname)
+
+        for fname in files:
+            s_fp = Path(root) / fname
+            d_fp = target_dir / fname
+            r_fp = _resolve_target_path(s_fp, ct_rootfs=ct_rootfs)
+            if r_fp is None or not r_fp.is_file():
+                continue
+
+            real_key = str(r_fp)
+            if real_key in copied_by_real_target:
+                existing_dst = copied_by_real_target[real_key]
+                rel_target = os.path.relpath(existing_dst, start=d_fp.parent)
+                if d_fp.exists() or os.path.islink(d_fp):
+                    _remove_path(d_fp)
+                os.symlink(rel_target, d_fp)
+            else:
+                shutil.copyfile(r_fp, d_fp)
+                shutil.copystat(r_fp, d_fp)
+                copied_by_real_target[real_key] = d_fp
+
+
 def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
     sync_ramdisk_config_files(cfg)
     u = cfg["unsloth"]
+    ctid = str(u.get("ctid", "107"))
     rd_models = Path(cfg.get("ramdisk_models_dir", "/mnt/ramdisk/models"))
     rd_models.mkdir(parents=True, exist_ok=True)
-    for meta in ROLE_META.values():
-        Path(meta["folder"]).mkdir(parents=True, exist_ok=True)
-
-    host_cache = Path(u.get("hf_cache_host_path", ""))
     logs = []
+    _flatten_role_subdirs(rd_models, logs)
+
+    host_cache_str = (u.get("hf_cache_host_path") or "").strip()
+    host_cache = Path(host_cache_str) if host_cache_str else None
+    ct_rootfs = _get_ct_rootfs_on_host(ctid, hint_path=host_cache_str)
     copied = []
     removed = []
 
@@ -605,97 +742,101 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
     if not selected_set:
         logs.append("Attenzione: nessun modello selezionato nella WebUI.")
 
+    if clean_unselected and rd_models.exists():
+        for entry in list(rd_models.iterdir()):
+            if entry.name.startswith("models--"):
+                mid = entry.name[len("models--"):].replace("--", "/")
+                if mid not in selected_set:
+                    _remove_path(entry)
+                    removed.append(mid)
+                    logs.append(f"Rimosso da RAMDisk (non selezionato): {mid}")
+            elif entry.is_file() and entry.suffix.lower() in (".gguf", ".safetensors"):
+                if entry.stem not in selected_set and entry.name not in selected_set:
+                    _remove_path(entry)
+                    removed.append(entry.stem)
+                    logs.append(f"Rimosso file modello da RAMDisk (non selezionato): {entry.name}")
+
     ct_sources = _find_model_sources_in_ct(u)
     target_destinations = set()
 
     for mid in selected_set:
         safe_name = "models--" + mid.replace("/", "--")
-        role = classify_model(mid)
-        role_dir = Path(role_folder_for(role))
-        role_dir.mkdir(parents=True, exist_ok=True)
+        dst = rd_models / safe_name
 
-        dst = role_dir / safe_name
-        legacy_flat = rd_models / safe_name
-
-        if dst.exists():
-            target_destinations.add(str(dst.resolve()))
-            logs.append(f"Gia presente in RAMDisk ({role_dir}): {mid}")
-            continue
-
-        if legacy_flat.exists():
-            try:
-                shutil.move(str(legacy_flat), str(dst))
+        if dst.exists() or os.path.islink(dst):
+            sz_existing = get_dir_size_bytes(str(dst))
+            if sz_existing > 0 and not _has_broken_symlinks(dst):
                 target_destinations.add(str(dst.resolve()))
-                copied.append(mid)
-                logs.append(f"Spostato in cartella ruolo {role_dir}: {mid}")
+                logs.append(f"Gia presente in RAMDisk ({rd_models}): {mid} ({round(sz_existing / (1024**3), 2)} GB)")
                 continue
-            except Exception as exc:
-                logs.append(f"Errore spostamento {mid} in {role_dir}: {exc}")
+            else:
+                _remove_path(dst)
+                logs.append(f"Rimossa copia incompleta o con link rotti per {mid}, procedo con copia fisica completa...")
 
-        src_host = host_cache / safe_name if str(host_cache) else None
-        if src_host and src_host.exists():
-            try:
-                shutil.copytree(src_host, dst, symlinks=False)
-                target_destinations.add(str(dst.resolve()))
-                copied.append(mid)
-                logs.append(f"Copiato da host in {dst}: {mid}")
-            except Exception as exc:
-                logs.append(f"Errore copia da host per {mid}: {exc}")
+        direct_src = None
+        if host_cache and (host_cache / safe_name).exists():
+            direct_src = host_cache / safe_name
         elif mid in ct_sources:
             ct_meta = ct_sources[mid]
             ct_src = ct_meta["path"] if isinstance(ct_meta, dict) else ct_meta
-            tmp_stage = Path(tempfile.mkdtemp(prefix="rd_stage_"))
-            ctid = str(u.get("ctid", "107"))
+            mapped_host = _map_ct_path_to_host(ct_src, ctid, hint_path=host_cache_str)
+            if mapped_host and mapped_host.exists():
+                direct_src = mapped_host
+
+        if direct_src is not None:
+            src_bytes = get_dir_size_bytes(str(direct_src), ct_rootfs=ct_rootfs)
+            final_dst = (rd_models / direct_src.name) if direct_src.is_file() else dst
+            try:
+                _copy_model_fully_to_ramdisk(direct_src, final_dst, ct_rootfs=ct_rootfs)
+                target_destinations.add(str(final_dst.resolve()))
+                copied.append(mid)
+                logs.append(
+                    f"Copiato fisicamente in RAMDisk da host ZFS ({direct_src}) -> {final_dst}: "
+                    f"{mid} ({round(src_bytes / (1024**3), 2)} GB)"
+                )
+            except Exception as exc:
+                _remove_path(final_dst)
+                logs.append(f"[ERR] Errore copia fisica in RAMDisk per {mid}: {exc}")
+        elif mid in ct_sources:
+            ct_meta = ct_sources[mid]
+            ct_src = ct_meta["path"] if isinstance(ct_meta, dict) else ct_meta
+            tmp_stage = Path(tempfile.mkdtemp(prefix="rd_stage_", dir="/mnt/ramdisk"))
             staged_target = tmp_stage / Path(ct_src).name
             cp_res = run_cmd(["pct", "pull", ctid, ct_src, str(staged_target)])
             if cp_res.returncode == 0 and staged_target.exists():
                 try:
-                    if staged_target.is_file():
-                        final_dst = role_dir / staged_target.name
-                        shutil.move(str(staged_target), str(final_dst))
-                        target_destinations.add(str(final_dst.resolve()))
-                    else:
-                        shutil.move(str(staged_target), str(dst))
-                        target_destinations.add(str(dst.resolve()))
+                    final_dst = (rd_models / staged_target.name) if staged_target.is_file() else dst
+                    _copy_model_fully_to_ramdisk(staged_target, final_dst, ct_rootfs=ct_rootfs)
+                    target_destinations.add(str(final_dst.resolve()))
                     copied.append(mid)
-                    logs.append(f"Copiato da CT {ctid} ({ct_src}) in {role_dir}: {mid}")
+                    logs.append(f"Copiato fisicamente dal CT {ctid} ({ct_src}) in {final_dst}: {mid}")
                 except Exception as exc:
-                    logs.append(f"Errore spostamento in {role_dir} per {mid}: {exc}")
+                    _remove_path(final_dst)
+                    logs.append(f"[ERR] Errore spostamento in {rd_models} per {mid}: {exc}")
             else:
-                logs.append(f"Impossibile prelevare {ct_src} dal CT {ctid}: {cp_res.stderr.strip() or cp_res.stdout.strip()}")
+                logs.append(f"[ERR] Impossibile prelevare {ct_src} dal CT {ctid}: {cp_res.stderr.strip() or cp_res.stdout.strip()}")
             shutil.rmtree(tmp_stage, ignore_errors=True)
         else:
-            logs.append(f"Sorgente non trovata su host ({host_cache}) ne su CT ({u.get('ctid', '107')}) per: {mid}")
-
-    if clean_unselected and rd_models.exists():
-        for root, dirs, files in os.walk(rd_models, followlinks=False):
-            for dname in list(dirs):
-                if dname.startswith("models--"):
-                    entry = Path(root) / dname
-                    mid = dname[len("models--"):].replace("--", "/")
-                    if str(entry.resolve()) not in target_destinations:
-                        _remove_path(entry)
-                        removed.append(mid)
-                        logs.append(f"Rimosso da RAMDisk (non selezionato): {mid}")
-            for fname in list(files):
-                if fname.lower().endswith((".gguf", ".safetensors")):
-                    fp = Path(root) / fname
-                    if str(fp.resolve()) not in target_destinations:
-                        _remove_path(fp)
-                        removed.append(fp.stem)
-                        logs.append(f"Rimosso file modello da RAMDisk (non selezionato): {fname}")
+            logs.append(f"[ERR] Sorgente non trovata su host ne su CT ({ctid}) per: {mid}")
 
     env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
     svc_name = u.get("service_name", "unsloth")
     active_list = ",".join(sorted(selected_set))
-    role_folders_json = json.dumps({k: v["folder"] for k, v in ROLE_META.items()})
+    q_env = shlex.quote(env_path)
+    q_svc = shlex.quote(svc_name)
+    q_models_dir = shlex.quote(str(rd_models))
+    q_active = shlex.quote(active_list)
     remote_cmd = (
-        f"mkdir -p \"$(dirname '{env_path}')\" && "
-        f"touch '{env_path}' && "
-        f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' '{env_path}' > '{env_path}.tmp' || true; "
-        f"{{ cat '{env_path}.tmp'; echo 'HF_HUB_CACHE=/mnt/ramdisk/models'; echo 'RAMDISK_ACTIVE=1'; echo \"RAMDISK_MODELS={active_list}\"; echo \"RAMDISK_ROLE_FOLDERS='{role_folders_json}'\"; }} > '{env_path}' && "
-        f"rm -f '{env_path}.tmp' && "
-        f"(systemctl restart '{svc_name}' 2>/dev/null || service '{svc_name}' restart 2>/dev/null || true)"
+        f"mkdir -p \"$(dirname {q_env})\" && "
+        f"touch {q_env} && "
+        f"grep -vE '^(HF_HUB_CACHE|RAMDISK_ACTIVE|RAMDISK_MODELS|RAMDISK_ROLE_FOLDERS)=' {q_env} > {q_env}.tmp || true; "
+        f"{{ cat {q_env}.tmp; "
+        f"printf 'HF_HUB_CACHE=%s\\n' {q_models_dir}; "
+        f"printf 'RAMDISK_ACTIVE=1\\n'; "
+        f"printf 'RAMDISK_MODELS=%s\\n' {q_active}; "
+        f"printf 'RAMDISK_ROLE_FOLDERS=%s\\n' {q_models_dir}; }} > {q_env} && "
+        f"rm -f {q_env}.tmp && "
+        f"(systemctl restart {q_svc} 2>/dev/null || service {q_svc} restart 2>/dev/null || true)"
     )
     res = _exec_in_ct(u, remote_cmd)
     if res.returncode != 0:
@@ -728,6 +869,7 @@ def clear_ramdisk(cfg):
                     fp = Path(root) / fname
                     _remove_path(fp)
                     removed.append(fp.stem)
+        _flatten_role_subdirs(rd_models, logs)
     logs.append(f"Scaricata RAMDisk ({len(removed)} modelli rimossi)")
     _restore_original_unsloth_env(cfg.get("unsloth", {}), logs)
     return {"ok": True, "removed": removed, "logs": logs}
@@ -1087,6 +1229,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("startBtn").addEventListener("click", async () => {
       const selected = Array.from(checkedIds);
       const clean = document.getElementById("cleanUnselected").checked;
+      appendLog("Avvio caricamento RAMDisk in corso...");
       const data = await apiRequest("/api/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
