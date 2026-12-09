@@ -581,11 +581,15 @@ def _map_ct_path_to_host(ct_path: str, ctid: str, hint_path: str = ""):
     return mapped if mapped.exists() else None
 
 
-def _resolve_target_stat(fp: Path, ct_rootfs=None):
+def _resolve_target_path(fp: Path, ct_rootfs=None):
+    """Risolve un file o symlink (inclusi link assoluti interni al rootfs del CT) al Path reale sull'host."""
     try:
-        return os.stat(fp, follow_symlinks=True)
+        resolved = Path(os.path.realpath(fp))
+        if resolved.exists():
+            return resolved
     except OSError:
         pass
+
     if os.path.islink(fp):
         try:
             raw_link = os.readlink(fp)
@@ -597,12 +601,22 @@ def _resolve_target_stat(fp: Path, ct_rootfs=None):
                 if inferred is not None and inferred not in roots:
                     roots.append(inferred)
                 for root_base in roots:
-                    candidate = root_base / raw_link.lstrip("/")
+                    candidate = Path(os.path.realpath(root_base / raw_link.lstrip("/")))
                     if candidate.exists():
-                        return os.stat(candidate, follow_symlinks=True)
+                        return candidate
         except OSError:
             pass
     return None
+
+
+def _resolve_target_stat(fp: Path, ct_rootfs=None):
+    target = _resolve_target_path(fp, ct_rootfs=ct_rootfs)
+    if target is None:
+        return None
+    try:
+        return os.stat(target, follow_symlinks=True)
+    except OSError:
+        return None
 
 
 def get_dir_size_bytes(path_str, ct_rootfs=None):
@@ -1084,12 +1098,73 @@ def _flatten_role_subdirs(rd_models: Path, logs):
         logs.append(f"Appiattita sottocartella {child.name} in {rd_models}")
 
 
-def _fast_copy_tree_preserve_links(src: Path, dst: Path):
-    if src.is_file():
-        shutil.copyfile(src, dst)
-        shutil.copystat(src, dst)
+def _has_broken_symlinks(path_obj: Path) -> bool:
+    if not path_obj.exists() and not os.path.islink(path_obj):
+        return True
+    if os.path.islink(path_obj) and not path_obj.exists():
+        return True
+    if path_obj.is_dir():
+        for root, dirs, files in os.walk(path_obj, followlinks=False):
+            for name in dirs + files:
+                p = Path(root) / name
+                if os.path.islink(p) and not p.exists():
+                    return True
+    return False
+
+
+def _copy_model_fully_to_ramdisk(src: Path, dst: Path, ct_rootfs=None):
+    """
+    Copia fisicamente il modello in RAMDisk risolvendo ogni symlink al file reale
+    e mantenendo i symlink interni di snapshots/ verso i blobs locali in RAMDisk
+    senza duplicare i pesi.
+    """
+    if ct_rootfs is None:
+        ct_rootfs = _detect_ct_rootfs(src)
+
+    real_src = _resolve_target_path(src, ct_rootfs=ct_rootfs)
+    if real_src is None or not real_src.exists():
+        raise FileNotFoundError(f"Sorgente non trovata o link rotto: {src}")
+
+    if real_src.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(real_src, dst)
+        shutil.copystat(real_src, dst)
         return
-    shutil.copytree(src, dst, symlinks=True, copy_function=shutil.copyfile)
+
+    dst.mkdir(parents=True, exist_ok=True)
+    copied_by_real_target = {}
+
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel_root = Path(root).relative_to(src)
+        target_dir = dst / rel_root
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        for dname in list(dirs):
+            s_dir = Path(root) / dname
+            if os.path.islink(s_dir):
+                r_dir = _resolve_target_path(s_dir, ct_rootfs=ct_rootfs)
+                if r_dir and r_dir.is_dir():
+                    _copy_model_fully_to_ramdisk(r_dir, target_dir / dname, ct_rootfs=ct_rootfs)
+                dirs.remove(dname)
+
+        for fname in files:
+            s_fp = Path(root) / fname
+            d_fp = target_dir / fname
+            r_fp = _resolve_target_path(s_fp, ct_rootfs=ct_rootfs)
+            if r_fp is None or not r_fp.is_file():
+                continue
+
+            real_key = str(r_fp)
+            if real_key in copied_by_real_target:
+                existing_dst = copied_by_real_target[real_key]
+                rel_target = os.path.relpath(existing_dst, start=d_fp.parent)
+                if d_fp.exists() or os.path.islink(d_fp):
+                    _remove_path(d_fp)
+                os.symlink(rel_target, d_fp)
+            else:
+                shutil.copyfile(r_fp, d_fp)
+                shutil.copystat(r_fp, d_fp)
+                copied_by_real_target[real_key] = d_fp
 
 
 def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
@@ -1103,6 +1178,7 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
 
     host_cache_str = (u.get("hf_cache_host_path") or "").strip()
     host_cache = Path(host_cache_str) if host_cache_str else None
+    ct_rootfs = _get_ct_rootfs_on_host(ctid, hint_path=host_cache_str)
     copied = []
     removed = []
 
@@ -1133,15 +1209,15 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
         safe_name = "models--" + mid.replace("/", "--")
         dst = rd_models / safe_name
 
-        if dst.exists():
+        if dst.exists() or os.path.islink(dst):
             sz_existing = get_dir_size_bytes(str(dst))
-            if sz_existing > 0:
+            if sz_existing > 0 and not _has_broken_symlinks(dst):
                 target_destinations.add(str(dst.resolve()))
                 logs.append(f"Gia presente in RAMDisk ({rd_models}): {mid} ({round(sz_existing / (1024**3), 2)} GB)")
                 continue
             else:
                 _remove_path(dst)
-                logs.append(f"Rimossa directory vuota residua per {mid}, procedo con ricopia...")
+                logs.append(f"Rimossa copia incompleta o con link rotti per {mid}, procedo con copia fisica completa...")
 
         direct_src = None
         if host_cache and (host_cache / safe_name).exists():
@@ -1154,28 +1230,19 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
                 direct_src = mapped_host
 
         if direct_src is not None:
-            src_bytes = get_dir_size_bytes(str(direct_src))
-            st_vfs = os.statvfs("/mnt/ramdisk")
-            avail_bytes = st_vfs.f_bavail * st_vfs.f_frsize
-            if src_bytes > avail_bytes:
-                logs.append(
-                    f"[ERR] Spazio RAMDisk insufficiente per {mid}: richiesti {round(src_bytes / (1024**3), 2)} GB, "
-                    f"disponibili {round(avail_bytes / (1024**3), 2)} GB."
-                )
-                continue
-
+            src_bytes = get_dir_size_bytes(str(direct_src), ct_rootfs=ct_rootfs)
             final_dst = (rd_models / direct_src.name) if direct_src.is_file() else dst
             try:
-                _fast_copy_tree_preserve_links(direct_src, final_dst)
+                _copy_model_fully_to_ramdisk(direct_src, final_dst, ct_rootfs=ct_rootfs)
                 target_destinations.add(str(final_dst.resolve()))
                 copied.append(mid)
                 logs.append(
-                    f"Copiato direttamente da host ZFS ({direct_src}) in {final_dst}: "
+                    f"Copiato fisicamente in RAMDisk da host ZFS ({direct_src}) -> {final_dst}: "
                     f"{mid} ({round(src_bytes / (1024**3), 2)} GB)"
                 )
             except Exception as exc:
                 _remove_path(final_dst)
-                logs.append(f"Errore copia diretta da host per {mid}: {exc}")
+                logs.append(f"[ERR] Errore copia fisica in RAMDisk per {mid}: {exc}")
         elif mid in ct_sources:
             ct_meta = ct_sources[mid]
             ct_src = ct_meta["path"] if isinstance(ct_meta, dict) else ct_meta
@@ -1185,17 +1252,18 @@ def apply_ramdisk_start(cfg, selected_models, clean_unselected=True):
             if cp_res.returncode == 0 and staged_target.exists():
                 try:
                     final_dst = (rd_models / staged_target.name) if staged_target.is_file() else dst
-                    shutil.move(str(staged_target), str(final_dst))
+                    _copy_model_fully_to_ramdisk(staged_target, final_dst, ct_rootfs=ct_rootfs)
                     target_destinations.add(str(final_dst.resolve()))
                     copied.append(mid)
-                    logs.append(f"Copiato da CT {ctid} ({ct_src}) in {final_dst}: {mid}")
+                    logs.append(f"Copiato fisicamente dal CT {ctid} ({ct_src}) in {final_dst}: {mid}")
                 except Exception as exc:
-                    logs.append(f"Errore spostamento in {rd_models} per {mid}: {exc}")
+                    _remove_path(final_dst)
+                    logs.append(f"[ERR] Errore spostamento in {rd_models} per {mid}: {exc}")
             else:
-                logs.append(f"Impossibile prelevare {ct_src} dal CT {ctid}: {cp_res.stderr.strip() or cp_res.stdout.strip()}")
+                logs.append(f"[ERR] Impossibile prelevare {ct_src} dal CT {ctid}: {cp_res.stderr.strip() or cp_res.stdout.strip()}")
             shutil.rmtree(tmp_stage, ignore_errors=True)
         else:
-            logs.append(f"Sorgente non trovata su host ne su CT ({ctid}) per: {mid}")
+            logs.append(f"[ERR] Sorgente non trovata su host ne su CT ({ctid}) per: {mid}")
 
     env_path = u.get("config_path_in_ct", "/opt/unsloth.env")
     svc_name = u.get("service_name", "unsloth")
@@ -1830,6 +1898,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 PYEOF
   if [[ ! -f "$ORCH_APP" ]] || ! cmp -s "$tmp_app" "$ORCH_APP"; then
     mv "$tmp_app" "$ORCH_APP"
