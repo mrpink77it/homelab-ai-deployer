@@ -3,13 +3,13 @@ set -euo pipefail
 
 log()  { printf '[INFO] %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
-err()  { printf '[ERRORE] %s\n' "$*" >&2; exit 1; }
+err()  { printf '[ERRORE] %s\n' "$*" >&2; return 1 2>/dev/null || exit 1; }
 
 ensure_prereqs() {
     local pkgs=()
     command -v curl >/dev/null 2>&1 || pkgs+=(curl)
     command -v jq >/dev/null 2>&1   || pkgs+=(jq)
-    command -v ca-certificates >/dev/null 2>&1 || pkgs+=(ca-certificates)
+    dpkg -s ca-certificates >/dev/null 2>&1 || pkgs+=(ca-certificates)
 
     if [ "${#pkgs[@]}" -gt 0 ]; then
         log "Installazione prerequisiti: ${pkgs[*]}"
@@ -18,25 +18,29 @@ ensure_prereqs() {
         elif command -v sudo >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
         else
-            err "Servono i privilegi di root o sudo per installare: ${pkgs[*]}"
+            err "Servono privilegi di root o sudo per installare: ${pkgs[*]}"
         fi
     fi
 }
 
 install_claude_code() {
-    if command -v claude >/dev/null 2>&1; then
-        log "Claude Code già presente: $(claude --version 2>/dev/null || echo 'versione non rilevata')"
-        return 0
-    fi
-
-    log "Installazione nativa di Claude Code..."
-    curl -fsSL https://claude.ai/install.sh | bash
-
     export PATH="$HOME/.local/bin:$PATH"
-    if ! command -v claude >/dev/null 2>&1; then
-        err "Binario 'claude' non trovato in PATH dopo l'installazione. Controlla $HOME/.local/bin."
+
+    if ! command -v claude >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/claude" ]; then
+        log "Installazione nativa di Claude Code..."
+        curl -fsSL https://claude.ai/install.sh | bash
     fi
-    log "Installazione completata: $(claude --version 2>/dev/null || true)"
+
+    if [ ! -x "$HOME/.local/bin/claude" ] && ! command -v claude >/dev/null 2>&1; then
+        err "Binario 'claude' non trovato in $HOME/.local/bin dopo l'installazione."
+    fi
+
+    # Symlink globale se eseguito come root (utile per container LXC e sessioni non-login)
+    if [ "$(id -u)" -eq 0 ] && [ -x "$HOME/.local/bin/claude" ]; then
+        ln -sf "$HOME/.local/bin/claude" /usr/local/bin/claude
+    fi
+
+    log "Claude Code pronto: $(claude --version 2>/dev/null || echo 'installato')"
 }
 
 prompt_config() {
@@ -49,7 +53,6 @@ prompt_config() {
         read -r BASE_URL
     fi
 
-    # Rimuove eventuale slash finale e avvisa se termina con /v1
     BASE_URL="${BASE_URL%/}"
     if [[ "$BASE_URL" == */v1 ]]; then
         warn "Hai inserito '/v1' in fondo a BASE_URL: l'SDK Anthropic aggiunge '/v1/messages' automaticamente."
@@ -75,9 +78,7 @@ write_settings() {
     mkdir -p "$claude_dir"
     chmod 700 "$claude_dir"
 
-    if [ ! -f "$settings_file" ]; then
-        printf '{}\n' > "$settings_file"
-    fi
+    [ -f "$settings_file" ] || printf '{}\n' > "$settings_file"
 
     local tmp_file
     tmp_file="$(mktemp)"
@@ -108,12 +109,26 @@ write_settings() {
     log "Configurazione salvata in $settings_file (permessi 600)."
 }
 
-ensure_path_in_bashrc() {
+configure_and_reload_bashrc() {
     local bashrc="$HOME/.bashrc"
-    local line='export PATH="$HOME/.local/bin:$PATH"'
-    if [ -f "$bashrc" ] && ! grep -Fq "$line" "$bashrc"; then
-        printf '\n# Claude Code CLI\n%s\n' "$line" >> "$bashrc"
-        log "Aggiunto ~/.local/bin al PATH in $bashrc."
+    local path_line='export PATH="$HOME/.local/bin:$PATH"'
+
+    touch "$bashrc"
+    if ! grep -Fq '.local/bin' "$bashrc"; then
+        printf '\n# Claude Code CLI\n%s\n' "$path_line" >> "$bashrc"
+        log "Aggiunto ~/.local/bin a $bashrc."
+    fi
+
+    export PATH="$HOME/.local/bin:$PATH"
+    hash -r 2>/dev/null || true
+
+    # Ricarica .bashrc nella shell corrente se lo script è stato avviato con 'source'
+    if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+        # shellcheck disable=SC1090
+        source "$bashrc"
+        log "File $bashrc ricaricato nella sessione corrente."
+    else
+        warn "Per aggiornare subito la shell corrente senza riaprire il terminale, esegui: source ~/.bashrc"
     fi
 }
 
@@ -122,8 +137,8 @@ main() {
     install_claude_code
     prompt_config
     write_settings
-    ensure_path_in_bashrc
-    log "Pronto. Avvia una sessione con 'claude' o testa con 'claude -p \"rispondi solo ok\"'."
+    configure_and_reload_bashrc
+    log "Test rapido: $(claude --version)"
 }
 
 main "$@"
