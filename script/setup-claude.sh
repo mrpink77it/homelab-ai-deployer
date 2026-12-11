@@ -6,9 +6,9 @@
 set -u
 
 # --- Parametri configurabili (modifica qui se cambi host/key/modello) ---------
-UNTHLO_HOST="http://192.168.1.217:8888"
-AUTH_TOKEN='sk-unsloth-e4c3cffa8b104890e9633b2831b1542d'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
-DEFAULT_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
+UNTHLO_HOST="http://HOST:PORT" # il tuo host
+AUTH_TOKEN='API KEY'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+DEFAULT_MODEL='MODEL' # es: 'unsloth/Qwen4-35B-A3B-GGUF'
 
 # Node.js ufficiale (>=22 richiesto da @anthropic-ai/claude-code; trixie offre 20)
 NODE_VER="v22.24.0"; NODE_BASE="/usr/local/node-${NODE_VER}-linux-x64"
@@ -96,8 +96,8 @@ EOF
 cat > /etc/profile.d/unsloth-llm.sh <<'PROFEOF'
 #!/bin/sh
 # Env globale Claude Code <-> Unsloth (gestita da claude-setup.sh)
-export ANTHROPIC_BASE_URL="http://192.168.1.217:8888"
-export ANTHROPIC_AUTH_TOKEN='sk-unsloth-e4c3cffa8b104890e9633b2831b1542d'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+export ANTHROPIC_BASE_URL="http://HOST:PORT" # il tuo host
+export ANTHROPIC_AUTH_TOKEN='API KEY'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
 export ANTHROPIC_API_KEY=''
 export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
@@ -109,8 +109,8 @@ chmod 644 /etc/profile.d/unsloth-llm.sh
 # --- 7) Wrapper: claude gia' puntato al modello locale ------------------------
 cat > /usr/local/bin/claude-unsloth <<'WEOF'
 #!/bin/bash
-export ANTHROPIC_BASE_URL="http://192.168.1.217:8888"
-export ANTHROPIC_AUTH_TOKEN='sk-unsloth-e4c3cffa8b104890e9633b2831b1542d'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+export ANTHROPIC_BASE_URL="http://HOST:PORT" # il tuo host
+export ANTHROPIC_AUTH_TOKEN='API KEY'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
 export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 exec claude "$@"
