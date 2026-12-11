@@ -1,144 +1,113 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# =============================================================================
+# Claude Code installer - local llm - Debian > 11 - Ubuntu > 22
+# =============================================================================
+set -u
+UNTHLO_HOST="http://192.168.1.217:8888"
+AUTH_TOKEN='[redacted]'
+DEFAULT_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
+NODE_VER="v22.24.0"; NODE_BASE="/usr/local/node-${NODE_VER}-linux-x64"
+CLAUDE_PREFIX="/opt/claude-global"
+LOCALE_IT="it_IT.UTF-8"; TZ_TZDATA="Europe/Rome"; KEYMAP="it"
+export DEBIAN_FRONTEND=noninteractive
+log(){ echo "[install-claude-unsloth] $*"; }
+warn(){ echo "[install-claude-unsloth] WARN: $*" >&2; }
+[ "$(id -u)" = "0" ] || { echo "Esegui come root: sudo bash $0" >&2; exit 1; }
+APT_PKGS=(git gh curl wget build-essential mc btop sshpass locales ca-certificates)
+MODE="all"
+while [ $# -gt 0 ]; do case "$1" in --only) MODE="$2"; shift 2 ;; *) warn "opzione ignorata: $1" ;; esac; done
 
-log()  { printf '[INFO] %s\n' "$*"; }
-warn() { printf '[WARN] %s\n' "$*" >&2; }
-err()  { printf '[ERRORE] %s\n' "$*" >&2; return 1 2>/dev/null || exit 1; }
+# --- 1) Dipendenze di base ----------------------------------------------------
+apt-get update -qq
+if [ "$MODE" = all ] || [ "$MODE" = packages ]; then apt-get install -y --no-install-recommends "${APT_PKGS[@]}"; fi
 
-ensure_prereqs() {
-    local pkgs=()
-    command -v curl >/dev/null 2>&1 || pkgs+=(curl)
-    command -v jq >/dev/null 2>&1   || pkgs+=(jq)
-    dpkg -s ca-certificates >/dev/null 2>&1 || pkgs+=(ca-certificates)
+# --- 2) Node.js ufficiale (>=22; tarball, nessuna dipendenza native) -----------
+if [ ! -d "$NODE_BASE" ]; then
+  curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz" -o /tmp/node.tar.xz
+  tar xJf /tmp/node.tar.xz -C /usr/local && rm -f /tmp/node.tar.xz
+fi
+ln -sfn "$NODE_BASE" /usr/local/node
+export PATH="/usr/local/node/bin:$CLAUDE_PREFIX/bin:$PATH"
 
-    if [ "${#pkgs[@]}" -gt 0 ]; then
-        log "Installazione prerequisiti: ${pkgs[*]}"
-        if [ "$(id -u)" -eq 0 ]; then
-            apt-get update -qq && apt-get install -y -qq "${pkgs[@]}"
-        elif command -v sudo >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
-        else
-            err "Servono privilegi di root o sudo per installare: ${pkgs[*]}"
-        fi
-    fi
+# --- 3) npm globale con prefix dedicato -> claude in /usr/local/bin per tutti --
+npm config set prefix "$CLAUDE_PREFIX" >/dev/null 2>&1 || true
+[ -x "$CLAUDE_PREFIX/bin/claude" ] || npm install -g @anthropic-ai/claude-code --loglevel=error
+ln -sfn "$CLAUDE_PREFIX/bin/claude" /usr/local/bin/claude
+
+# --- 4) Locale it_IT.UTF-8 + tastiera console italiana (LXC: vconsole; host GUI: XKB)
+if ! locale -m "${LOCALE_IT}" >/dev/null 2>&1; then
+  sed -i 's/^#\?en_US\.UTF-8\//en_US.UTF-8/' /etc/locale.gen
+  sed -i 's/^#\?it_IT\.UTF-8\//it_IT.UTF-8/' /etc/locale.gen || true
+  grep -q '^it_IT\.UTF-8/' /etc/locale.gen || echo 'it_IT.UTF-8 UTF-8' >> /etc/locale.gen
+  locale-gen --no-purge >/dev/null 2>&1 || warn "locale-gen fallito (in container serve locales-full)"
+fi
+cat > /etc/default/locale <<EOF
+LANG=${LOCALE_IT}
+EOF
+cat > /etc/vconsole.conf <<EOF
+KEYMAP=${KEYMAP}
+EOF
+command -v setxkbmap >/dev/null 2>&1 && setxkbmap "$KEYMAP" 2>/dev/null || true
+
+# --- 5) Variabili globali per QUALUNQUE utente (login shell, SSH, cron/systemd) --
+cat > /etc/environment <<EOF
+TZ=UTC
+ANTHROPIC_BASE_URL=${UNTHLO_HOST}
+ANTHROPIC_AUTH_TOKEN=${AUTH_TOKEN}
+ANTHROPIC_API_KEY=
+ANTHROPIC_MODEL=${DEFAULT_MODEL}
+CLAUDE_CODE_ATTRIBUTION_HEADER=0
+CLAUDE_CODE_ENABLE_TELEMETRY=0
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/node/bin:${CLAUDE_PREFIX}/bin"
+EOF
+
+cat > /etc/profile.d/unsloth-llm.sh <<'PROFEOF'
+#!/bin/sh
+# Env globale Claude Code <-> Unsloth (gestita da install-claude-unsloth.sh)
+export ANTHROPIC_BASE_URL="__TOKEN_HOST__"
+export ANTHROPIC_AUTH_TOKEN='__TOKEN__'
+export ANTHROPIC_API_KEY=''
+export ANTHROPIC_MODEL='__MODEL__'
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+export CLAUDE_CODE_ENABLE_TELEMETRY=0
+export PATH="$PATH:/usr/local/node/bin:/opt/claude-global/bin"
+PROFEOF
+chmod 644 /etc/profile.d/unsloth-llm.sh
+
+# --- 6) settings.json di Claude Code per ogni utente reale ---------------------
+for U in root $(getent passwd | cut -d: -f1); do
+  [ "$U" = "nobody" ] && continue
+  H=$(getent home "$U" | cut -d: -f1); [ -z "$H" ] && continue
+  D="$H/.claude"; mkdir -p "$D" 2>/dev/null || continue
+  if [ ! -s "$D/settings.json" ]; then
+    cat > "$D/settings.json" <<JSONEOF
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "${UNTHLO_HOST}",
+    "ANTHROPIC_AUTH_TOKEN": "${AUTH_TOKEN}",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_MODEL": "${DEFAULT_MODEL}",
+    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
+  }
 }
+JSONEOF
+    chown -R "$U":"$U" "$D" 2>/dev/null || true
+  fi
+done
 
-install_claude_code() {
-    export PATH="$HOME/.local/bin:$PATH"
+# --- 7) Wrapper: claude gia' puntato al modello locale -------------------------
+cat > /usr/local/bin/unsloth-claude <<'WEOF'
+#!/bin/bash
+export ANTHROPIC_BASE_URL="__TOKEN_HOST__"
+export ANTHROPIC_AUTH_TOKEN='__TOKEN__'
+export ANTHROPIC_MODEL='__MODEL__'
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+exec claude "$@"
+WEOF
+chmod +x /usr/local/bin/unsloth-claude
 
-    if ! command -v claude >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/claude" ]; then
-        log "Installazione nativa di Claude Code..."
-        curl -fsSL https://claude.ai/install.sh | bash
-    fi
-
-    if [ ! -x "$HOME/.local/bin/claude" ] && ! command -v claude >/dev/null 2>&1; then
-        err "Binario 'claude' non trovato in $HOME/.local/bin dopo l'installazione."
-    fi
-
-    # Symlink globale se eseguito come root (utile per container LXC e sessioni non-login)
-    if [ "$(id -u)" -eq 0 ] && [ -x "$HOME/.local/bin/claude" ]; then
-        ln -sf "$HOME/.local/bin/claude" /usr/local/bin/claude
-    fi
-
-    log "Claude Code pronto: $(claude --version 2>/dev/null || echo 'installato')"
-}
-
-prompt_config() {
-    BASE_URL="${CLAUDE_BASE_URL:-}"
-    API_KEY="${CLAUDE_API_KEY:-}"
-    MODEL_NAME="${CLAUDE_MODEL:-}"
-
-    if [ -z "$BASE_URL" ]; then
-        printf "Endpoint base (es. https://api.tuo-gateway.tld, invio per default Anthropic): "
-        read -r BASE_URL
-    fi
-
-    BASE_URL="${BASE_URL%/}"
-    if [[ "$BASE_URL" == */v1 ]]; then
-        warn "Hai inserito '/v1' in fondo a BASE_URL: l'SDK Anthropic aggiunge '/v1/messages' automaticamente."
-    fi
-
-    if [ -z "$API_KEY" ]; then
-        printf "API Key / Token: "
-        stty -echo
-        read -r API_KEY
-        stty echo
-        printf "\n"
-    fi
-
-    if [ -z "$MODEL_NAME" ]; then
-        printf "Modello di default (opzionale, invio per lasciare predefinito): "
-        read -r MODEL_NAME
-    fi
-}
-
-write_settings() {
-    local claude_dir="$HOME/.claude"
-    local settings_file="$claude_dir/settings.json"
-    mkdir -p "$claude_dir"
-    chmod 700 "$claude_dir"
-
-    [ -f "$settings_file" ] || printf '{}\n' > "$settings_file"
-
-    local tmp_file
-    tmp_file="$(mktemp)"
-
-    jq --arg base_url "$BASE_URL" \
-       --arg api_key "$API_KEY" \
-       --arg model "$MODEL_NAME" '
-      .env = (.env // {}) |
-      if ($base_url | length) > 0 then
-        .env.ANTHROPIC_BASE_URL = $base_url
-      else
-        del(.env.ANTHROPIC_BASE_URL)
-      end |
-      if ($api_key | length) > 0 then
-        .env.ANTHROPIC_API_KEY = $api_key
-      else
-        .
-      end |
-      if ($model | length) > 0 then
-        .env.ANTHROPIC_MODEL = $model
-      else
-        .
-      end
-    ' "$settings_file" > "$tmp_file"
-
-    mv "$tmp_file" "$settings_file"
-    chmod 600 "$settings_file"
-    log "Configurazione salvata in $settings_file (permessi 600)."
-}
-
-configure_and_reload_bashrc() {
-    local bashrc="$HOME/.bashrc"
-    local path_line='export PATH="$HOME/.local/bin:$PATH"'
-
-    touch "$bashrc"
-    if ! grep -Fq '.local/bin' "$bashrc"; then
-        printf '\n# Claude Code CLI\n%s\n' "$path_line" >> "$bashrc"
-        log "Aggiunto ~/.local/bin a $bashrc."
-    fi
-
-    export PATH="$HOME/.local/bin:$PATH"
-    hash -r 2>/dev/null || true
-
-    # Ricarica .bashrc nella shell corrente se lo script è stato avviato con 'source'
-    if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
-        # shellcheck disable=SC1090
-        source "$bashrc"
-        log "File $bashrc ricaricato nella sessione corrente."
-    else
-        warn "Per aggiornare subito la shell corrente senza riaprire il terminale, esegui: source ~/.bashrc"
-    fi
-}
-
-main() {
-    ensure_prereqs
-    install_claude_code
-    prompt_config
-    write_settings
-    configure_and_reload_bashrc
-    log "Test rapido: $(claude --version)"
-}
-
-main "$@"
+log "Installazione/configurazione completata."
+claude --version 2>/dev/null || warn "claude non risponde a --version"
+node -v; gh --version | head -1
+locale 2>/dev/null | grep -E '^LANG' || true
