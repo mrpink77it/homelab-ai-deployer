@@ -99,7 +99,7 @@ cat > /etc/profile.d/unsloth-llm.sh <<'PROFEOF'
 export ANTHROPIC_BASE_URL="http://HOST:PORT" # il tuo host
 export ANTHROPIC_AUTH_TOKEN='API KEY'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
 export ANTHROPIC_API_KEY=''
-export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
+export ANTHROPIC_MODEL='MODEL' # es: 'unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 export CLAUDE_CODE_ENABLE_TELEMETRY=0
 export PATH="$PATH:/usr/local/node/bin:/opt/claude-global/bin"
@@ -111,7 +111,7 @@ cat > /usr/local/bin/claude-unsloth <<'WEOF'
 #!/bin/bash
 export ANTHROPIC_BASE_URL="http://HOST:PORT" # il tuo host
 export ANTHROPIC_AUTH_TOKEN='API KEY'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
-export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
+export ANTHROPIC_MODEL='MODEL' # es: 'unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 exec claude "$@"
 WEOF
