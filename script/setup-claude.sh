@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # claude-setup.sh
-# Claude Code Debian 13 local llm 
+# Claude Code Debian 13 local llm - IT - all users - default settings
 # =============================================================================
 set -u
 
