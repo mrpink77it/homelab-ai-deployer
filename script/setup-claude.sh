@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
 # claude-setup.sh
-# Claude Code local llm engine - Debian 13 trixie
+# Claude Code Debian 13 local llm 
 # =============================================================================
 set -u
 
 # --- Parametri configurabili (modifica qui se cambi host/key/modello) ---------
-UNTHLO_HOST="http://HOST:PORT"
-AUTH_TOKEN='__API_TOKEN__'          # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
-DEFAULT_MODEL='MODEL' # YOUR MODEL ES: 'unsloth/Qwen4-35B-A3B-GGUF'
+UNTHLO_HOST="http://192.168.1.217:8888"
+AUTH_TOKEN='sk-unsloth-e4c3cffa8b104890e9633b2831b1542d'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+DEFAULT_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
 
 # Node.js ufficiale (>=22 richiesto da @anthropic-ai/claude-code; trixie offre 20)
 NODE_VER="v22.24.0"; NODE_BASE="/usr/local/node-${NODE_VER}-linux-x64"
@@ -74,6 +74,7 @@ for U in root $(getent passwd | cut -d: -f1); do
     "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
     "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
   },
+  "permissions": { "defaultMode": "auto" },
   "autoUpdates": false
 }
 JSONEOF
@@ -96,7 +97,7 @@ cat > /etc/profile.d/unsloth-llm.sh <<'PROFEOF'
 #!/bin/sh
 # Env globale Claude Code <-> Unsloth (gestita da claude-setup.sh)
 export ANTHROPIC_BASE_URL="http://192.168.1.217:8888"
-export ANTHROPIC_AUTH_TOKEN='__API_TOKEN__'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+export ANTHROPIC_AUTH_TOKEN='sk-unsloth-e4c3cffa8b104890e9633b2831b1542d'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
 export ANTHROPIC_API_KEY=''
 export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
@@ -109,7 +110,7 @@ chmod 644 /etc/profile.d/unsloth-llm.sh
 cat > /usr/local/bin/claude-unsloth <<'WEOF'
 #!/bin/bash
 export ANTHROPIC_BASE_URL="http://192.168.1.217:8888"
-export ANTHROPIC_AUTH_TOKEN='__API_TOKEN__'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+export ANTHROPIC_AUTH_TOKEN='sk-unsloth-e4c3cffa8b104890e9633b2831b1542d'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
 export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 exec claude "$@"
