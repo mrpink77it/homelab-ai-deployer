@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Claude Code installer - local llm - Debian > 11 - Ubuntu > 22
+# claude-setup.sh
+# Claude Code local llm engine - Debian 13 trixie
 # =============================================================================
 set -u
+
+# --- Parametri configurabili (modifica qui se cambi host/key/modello) ---------
 UNTHLO_HOST="http://HOST:PORT"
-AUTH_TOKEN='YOUR API KEY'
-DEFAULT_MODEL='YOUR MODEL' ## ES: 'unsloth/Qwen4-35B-A3B-GGUF'
+AUTH_TOKEN='__API_TOKEN__'          # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+DEFAULT_MODEL='MODEL' # YOUR MODEL ES: 'unsloth/Qwen4-35B-A3B-GGUF'
+
+# Node.js ufficiale (>=22 richiesto da @anthropic-ai/claude-code; trixie offre 20)
 NODE_VER="v22.24.0"; NODE_BASE="/usr/local/node-${NODE_VER}-linux-x64"
 CLAUDE_PREFIX="/opt/claude-global"
-LOCALE_IT="it_IT.UTF-8"; TZ_TZDATA="Europe/Rome"; KEYMAP="it" #SET YOUR LOCALES DEFAULT
+
+# Locale + tastiera (LXC: vconsole serve alla console, XKB solo su host con GUI)
+LOCALE_IT="it_IT.UTF-8"; TZ_TZDATA="Europe/Rome"; KEYMAP="it"
+
 export DEBIAN_FRONTEND=noninteractive
-log(){ echo "[install-claude-unsloth] $*"; }
-warn(){ echo "[install-claude-unsloth] WARN: $*" >&2; }
-[ "$(id -u)" = "0" ] || { echo "Esegui come root: sudo bash $0" >&2; exit 1; }
+log(){ echo "[claude-setup] $*"; }
+warn(){ echo "[claude-setup] WARN: $*" >&2; }
+[ "$(id -u)" = "0" ] || { echo "Esegui come root: sudo bash claude-setup.sh" >&2; exit 1; }
+
 APT_PKGS=(git gh curl wget build-essential mc btop sshpass locales ca-certificates)
 MODE="all"
 while [ $# -gt 0 ]; do case "$1" in --only) MODE="$2"; shift 2 ;; *) warn "opzione ignorata: $1" ;; esac; done
@@ -21,7 +30,7 @@ while [ $# -gt 0 ]; do case "$1" in --only) MODE="$2"; shift 2 ;; *) warn "opzio
 apt-get update -qq
 if [ "$MODE" = all ] || [ "$MODE" = packages ]; then apt-get install -y --no-install-recommends "${APT_PKGS[@]}"; fi
 
-# --- 2) Node.js ufficiale (>=22; tarball, nessuna dipendenza native) -----------
+# --- 2) Node.js ufficiale (tarball, nessuna dipendenza native) -----------------
 if [ ! -d "$NODE_BASE" ]; then
   curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz" -o /tmp/node.tar.xz
   tar xJf /tmp/node.tar.xz -C /usr/local && rm -f /tmp/node.tar.xz
@@ -34,7 +43,7 @@ npm config set prefix "$CLAUDE_PREFIX" >/dev/null 2>&1 || true
 [ -x "$CLAUDE_PREFIX/bin/claude" ] || npm install -g @anthropic-ai/claude-code --loglevel=error
 ln -sfn "$CLAUDE_PREFIX/bin/claude" /usr/local/bin/claude
 
-# --- 4) Locale it_IT.UTF-8 + tastiera console italiana (LXC: vconsole; host GUI: XKB)
+# --- 4) Locale it_IT.UTF-8 + tastiera console italiana ------------------------
 if ! locale -m "${LOCALE_IT}" >/dev/null 2>&1; then
   sed -i 's/^#\?en_US\.UTF-8\//en_US.UTF-8/' /etc/locale.gen
   sed -i 's/^#\?it_IT\.UTF-8\//it_IT.UTF-8/' /etc/locale.gen || true
@@ -49,7 +58,29 @@ KEYMAP=${KEYMAP}
 EOF
 command -v setxkbmap >/dev/null 2>&1 && setxkbmap "$KEYMAP" 2>/dev/null || true
 
-# --- 5) Variabili globali per QUALUNQUE utente (login shell, SSH, cron/systemd) --
+# --- 5) settings.json di Claude Code: fonte PRINCIPALE delle env --------------
+# PAM in LXC non sempre applica /etc/environment, quindi il file e' la via affidabile.
+for U in root $(getent passwd | cut -d: -f1); do
+  [ "$U" = "nobody" ] && continue
+  H=$(getent home "$U" | cut -d: -f1); [ -z "$H" ] && continue
+  D="$H/.claude"; mkdir -p "$D" 2>/dev/null || continue
+  cat > "$D/settings.json" <<JSONEOF
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "${UNTHLO_HOST}",
+    "ANTHROPIC_AUTH_TOKEN": "${AUTH_TOKEN}",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_MODEL": "${DEFAULT_MODEL}",
+    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
+  },
+  "autoUpdates": false
+}
+JSONEOF
+  chown -R "$U":"$U" "$D" 2>/dev/null || true
+done
+
+# --- 6) Variabili globali per QUALUNQUE utente (doppia via, idempotente) -------
 cat > /etc/environment <<EOF
 TZ=UTC
 ANTHROPIC_BASE_URL=${UNTHLO_HOST}
@@ -63,49 +94,27 @@ EOF
 
 cat > /etc/profile.d/unsloth-llm.sh <<'PROFEOF'
 #!/bin/sh
-# Env globale Claude Code <-> Unsloth (gestita da install-claude-unsloth.sh)
-export ANTHROPIC_BASE_URL="__TOKEN_HOST__"
-export ANTHROPIC_AUTH_TOKEN='__TOKEN__'
+# Env globale Claude Code <-> Unsloth (gestita da claude-setup.sh)
+export ANTHROPIC_BASE_URL="http://192.168.1.217:8888"
+export ANTHROPIC_AUTH_TOKEN='__API_TOKEN__'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
 export ANTHROPIC_API_KEY=''
-export ANTHROPIC_MODEL='__MODEL__'
+export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 export CLAUDE_CODE_ENABLE_TELEMETRY=0
 export PATH="$PATH:/usr/local/node/bin:/opt/claude-global/bin"
 PROFEOF
 chmod 644 /etc/profile.d/unsloth-llm.sh
 
-# --- 6) settings.json di Claude Code per ogni utente reale ---------------------
-for U in root $(getent passwd | cut -d: -f1); do
-  [ "$U" = "nobody" ] && continue
-  H=$(getent home "$U" | cut -d: -f1); [ -z "$H" ] && continue
-  D="$H/.claude"; mkdir -p "$D" 2>/dev/null || continue
-  if [ ! -s "$D/settings.json" ]; then
-    cat > "$D/settings.json" <<JSONEOF
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "${UNTHLO_HOST}",
-    "ANTHROPIC_AUTH_TOKEN": "${AUTH_TOKEN}",
-    "ANTHROPIC_API_KEY": "",
-    "ANTHROPIC_MODEL": "${DEFAULT_MODEL}",
-    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
-    "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
-  }
-}
-JSONEOF
-    chown -R "$U":"$U" "$D" 2>/dev/null || true
-  fi
-done
-
-# --- 7) Wrapper: claude gia' puntato al modello locale -------------------------
-cat > /usr/local/bin/unsloth-claude <<'WEOF'
+# --- 7) Wrapper: claude gia' puntato al modello locale ------------------------
+cat > /usr/local/bin/claude-unsloth <<'WEOF'
 #!/bin/bash
-export ANTHROPIC_BASE_URL="__TOKEN_HOST__"
-export ANTHROPIC_AUTH_TOKEN='__TOKEN__'
-export ANTHROPIC_MODEL='__MODEL__'
+export ANTHROPIC_BASE_URL="http://192.168.1.217:8888"
+export ANTHROPIC_AUTH_TOKEN='__API_TOKEN__'   # <-- SOSTITUISCI con la tua chiave sk-unsloth-...
+export ANTHROPIC_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 exec claude "$@"
 WEOF
-chmod +x /usr/local/bin/unsloth-claude
+chmod +x /usr/local/bin/claude-unsloth
 
 log "Installazione/configurazione completata."
 claude --version 2>/dev/null || warn "claude non risponde a --version"
