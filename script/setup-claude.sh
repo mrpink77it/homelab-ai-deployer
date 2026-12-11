@@ -3,12 +3,12 @@
 # Claude Code installer - local llm - Debian > 11 - Ubuntu > 22
 # =============================================================================
 set -u
-UNTHLO_HOST="http://192.168.1.217:8888"
-AUTH_TOKEN='[redacted]'
-DEFAULT_MODEL='unsloth/Qwen4-35B-A3B-GGUF'
+UNTHLO_HOST="http://HOST:PORT"
+AUTH_TOKEN='YOUR API KEY'
+DEFAULT_MODEL='YOUR MODEL' ## ES: 'unsloth/Qwen4-35B-A3B-GGUF'
 NODE_VER="v22.24.0"; NODE_BASE="/usr/local/node-${NODE_VER}-linux-x64"
 CLAUDE_PREFIX="/opt/claude-global"
-LOCALE_IT="it_IT.UTF-8"; TZ_TZDATA="Europe/Rome"; KEYMAP="it"
+LOCALE_IT="it_IT.UTF-8"; TZ_TZDATA="Europe/Rome"; KEYMAP="it" #SET YOUR LOCALES DEFAULT
 export DEBIAN_FRONTEND=noninteractive
 log(){ echo "[install-claude-unsloth] $*"; }
 warn(){ echo "[install-claude-unsloth] WARN: $*" >&2; }
