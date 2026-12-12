@@ -1,5 +1,5 @@
-https://github.com/JustVugg/colibri/blob/main/assets/colibri-logo.svg
-
+[https://github.com/JustVugg/colibri/blob/main/assets/colibri-logo.svg
+](https://github.com/JustVugg/colibri/blob/main/assets/colibri-logo.svg)
 # Colibrì  Service (`colibri.sh`)
 
 Script di installazione, configurazione e gestione completa per eseguire **[Colibrì](https://github.com/JustVugg/colibri)** come **servizio persistente `systemd`** su **Ubuntu** e **Debian**, sfruttando **tutte le GPU hardware disponibili (`0,1,...,n`) tramite backend Vulkan**.
