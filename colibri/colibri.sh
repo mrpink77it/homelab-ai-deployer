@@ -34,7 +34,8 @@ MODEL_DIR="${COLIBRI_MODEL_DIR:-/var/lib/colibri/models}"
 RUN_USER="${COLIBRI_USER:-root}"
 SERVER_PORT="${COLIBRI_PORT:-8080}"
 SERVER_HOST="${COLIBRI_HOST:-127.0.0.1}"
-API_WAIT_TIMEOUT="${COLIBRI_API_TIMEOUT:-300}"
+# 0 = nessuna scadenza temporale (attende finché il download/setup completa ed espone le API)
+API_WAIT_TIMEOUT="${COLIBRI_API_TIMEOUT:-0}"
 
 DRY_RUN=0
 DEBUG_MODE=0
@@ -118,7 +119,7 @@ Uso:
 Comandi:
   install          Installa dipendenze, stack Vulkan, imposta SOLO en_US.UTF-8,
                    clona Colibrì, rileva GPU Vulkan (0,1,...,n), esegue setup/avvio
-                   attendendo le API su localhost e crea il servizio systemd.
+                   con monitoraggio rete finché le API sono su localhost e crea il servizio.
   --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU Vulkan (0,1,...,n).
   reconfigure      Alias di --reconfigure.
   update           Aggiorna il repository Colibrì, riallinea e riavvia il servizio.
@@ -329,6 +330,41 @@ sync_colibri_repo() {
   log_ok "Repository Colibrì pronto in ${INSTALL_DIR}."
 }
 
+read_net_totals() {
+  # Somma byte RX e TX di tutte le interfacce non loopback da /proc/net/dev
+  awk -F'[: ]+' '
+    NR > 2 && $2 != "" && $2 != "lo" {
+      rx += $3
+      tx += $11
+    }
+    END { printf "%d %d\n", rx + 0, tx + 0 }
+  ' /proc/net/dev 2>/dev/null || echo "0 0"
+}
+
+format_bytes_rate() {
+  local bytes="$1"
+  awk -v b="$bytes" '
+    BEGIN {
+      if (b < 1024) printf "%.0f B/s", b
+      else if (b < 1048576) printf "%.1f KB/s", b / 1024
+      else if (b < 1073741824) printf "%.2f MB/s", b / 1048576
+      else printf "%.2f GB/s", b / 1073741824
+    }
+  '
+}
+
+format_bytes_total() {
+  local bytes="$1"
+  awk -v b="$bytes" '
+    BEGIN {
+      if (b < 1024) printf "%.0f B", b
+      else if (b < 1048576) printf "%.1f KB", b / 1024
+      else if (b < 1073741824) printf "%.2f MB", b / 1048576
+      else printf "%.2f GB", b / 1073741824
+    }
+  '
+}
+
 is_localhost_api_ready() {
   local host="$1"
   local port="$2"
@@ -363,11 +399,11 @@ run_setup_and_wait_localhost_api() {
   local icd_list="$2"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_warn "[SIMULAZIONE] Eseguirebbe setup/avvio di Colibrì e attenderebbe l'esposizione API su http://${SERVER_HOST}:${SERVER_PORT}."
+    log_warn "[SIMULAZIONE] Eseguirebbe setup/avvio di Colibrì e monitorerebbe il traffico di rete finché le API rispondono su http://${SERVER_HOST}:${SERVER_PORT}."
     return 0
   fi
 
-  log_info "Avvio procedura di setup/avvio Colibrì e attesa esposizione API su http://${SERVER_HOST}:${SERVER_PORT} (timeout ${API_WAIT_TIMEOUT}s)..."
+  log_info "Avvio setup/download modello e attesa API su http://${SERVER_HOST}:${SERVER_PORT} (attesa illimitata in base alla banda; CTRL+C per interrompere)..."
 
   local bg_log="/tmp/colibri-setup-bootstrap.log"
   : > "$bg_log"
@@ -390,9 +426,14 @@ run_setup_and_wait_localhost_api() {
   ) &
   local bg_pid=$!
 
+  local interval=3
   local elapsed=0
   local ready=0
-  while (( elapsed < API_WAIT_TIMEOUT )); do
+  local prev_rx=0 prev_tx=0
+  read -r prev_rx prev_tx < <(read_net_totals)
+  local start_rx="$prev_rx" start_tx="$prev_tx"
+
+  while true; do
     if is_localhost_api_ready "$SERVER_HOST" "$SERVER_PORT"; then
       ready=1
       break
@@ -403,21 +444,45 @@ run_setup_and_wait_localhost_api() {
       break
     fi
 
-    sleep 2
-    elapsed=$((elapsed + 2))
-    if (( elapsed % 10 == 0 )); then
-      log_info "In attesa delle API su http://${SERVER_HOST}:${SERVER_PORT}... (${elapsed}s/${API_WAIT_TIMEOUT}s)"
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+
+    local curr_rx=0 curr_tx=0
+    read -r curr_rx curr_tx < <(read_net_totals)
+    local delta_rx=$((curr_rx - prev_rx))
+    local delta_tx=$((curr_tx - prev_tx))
+    (( delta_rx < 0 )) && delta_rx=0
+    (( delta_tx < 0 )) && delta_tx=0
+    local rate_rx=$((delta_rx / interval))
+    local rate_tx=$((delta_tx / interval))
+    local session_rx=$((curr_rx - start_rx))
+    local session_tx=$((curr_tx - start_tx))
+    (( session_rx < 0 )) && session_rx=0
+    (( session_tx < 0 )) && session_tx=0
+
+    printf "%b[RETE / ATTESA]%b %ds | RX: %s (tot sessione: %s) | TX: %s (tot sessione: %s) -> in attesa di %s:%s\n" \
+      "$C_INFO" "$C_RESET" \
+      "$elapsed" \
+      "$(format_bytes_rate "$rate_rx")" "$(format_bytes_total "$session_rx")" \
+      "$(format_bytes_rate "$rate_tx")" "$(format_bytes_total "$session_tx")" \
+      "$SERVER_HOST" "$SERVER_PORT"
+
+    prev_rx="$curr_rx"
+    prev_tx="$curr_tx"
+
+    if [[ "$API_WAIT_TIMEOUT" -gt 0 && "$elapsed" -ge "$API_WAIT_TIMEOUT" ]]; then
+      break
     fi
   done
 
   if [[ "$ready" -eq 1 ]]; then
-    log_ok "API attive e raggiungibili su http://${SERVER_HOST}:${SERVER_PORT}! Arresto processo temporaneo di bootstrap per passare al servizio systemd..."
+    log_ok "API attive su http://${SERVER_HOST}:${SERVER_PORT}! Chiusura processo di bootstrap per avviare il servizio systemd..."
     kill "$bg_pid" 2>/dev/null || true
     wait "$bg_pid" 2>/dev/null || true
     return 0
   fi
 
-  log_warn "API non ancora esposte su http://${SERVER_HOST}:${SERVER_PORT} entro ${API_WAIT_TIMEOUT}s (o processo terminato). Ultimi log di bootstrap:"
+  log_warn "Processo di setup/avvio terminato prima dell'esposizione API su http://${SERVER_HOST}:${SERVER_PORT}. Ultimi log:"
   tail -n 25 "$bg_log" 2>/dev/null || true
   kill "$bg_pid" 2>/dev/null || true
   wait "$bg_pid" 2>/dev/null || true
