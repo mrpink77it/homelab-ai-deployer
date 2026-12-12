@@ -116,7 +116,7 @@ Uso:
   sudo ./${SCRIPT_NAME} [COMANDO] [OPZIONI]
 
 Comandi:
-  install          Installa dipendenze, driver/librerie Vulkan, imposta en_US.UTF-8,
+  install          Installa dipendenze, driver/librerie Vulkan, imposta SOLO en_US.UTF-8,
                    clona Colibrì, rileva GPU Vulkan (0,1,...,n) e crea il servizio systemd.
   --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU Vulkan (0,1,...,n).
   reconfigure      Alias di --reconfigure.
@@ -156,13 +156,16 @@ check_os_distro() {
 
 configure_en_us_utf8() {
   require_root "configure_en_us_utf8"
-  log_info "Impostazione esclusiva locale en_US.UTF-8 su tutte le variabili d'ambiente..."
+  log_info "Impostazione ESCLUSIVA locale en_US.UTF-8 su sistema e variabili d'ambiente..."
 
   if ! command -v locale-gen >/dev/null 2>&1; then
     run_shell "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq locales"
   fi
 
-  run_shell "sed -i -e 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen"
+  # Disabilita tutte le righe attive in /etc/locale.gen e abilita SOLO en_US.UTF-8 UTF-8
+  run_shell "sed -i -E 's/^[[:space:]]*([a-zA-Z0-9_@.-]+[[:space:]]+UTF-8)/# \1/' /etc/locale.gen"
+  run_shell "if grep -qE '^#?[[:space:]]*en_US\\.UTF-8[[:space:]]+UTF-8' /etc/locale.gen; then sed -i -E 's/^#?[[:space:]]*(en_US\\.UTF-8[[:space:]]+UTF-8)/\1/' /etc/locale.gen; else echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen; fi"
+
   run_cmd locale-gen en_US.UTF-8
   run_cmd update-locale \
     LANG=en_US.UTF-8 \
@@ -182,7 +185,7 @@ configure_en_us_utf8() {
     LANGUAGE=en_US.UTF-8
 
   apply_en_us_utf8_env
-  log_ok "Locale impostata su en_US.UTF-8."
+  log_ok "Locale impostata esclusivamente su en_US.UTF-8."
 }
 
 install_dependencies_and_vulkan() {
@@ -226,7 +229,6 @@ install_dependencies_and_vulkan() {
 }
 
 detect_vulkan_gpus() {
-  # Conta solo GPU hardware Vulkan (esclude CPU / llvmpipe / lavapipe / swiftshader)
   local gpu_count=0
   if command -v vulkaninfo >/dev/null 2>&1; then
     local current_name=""
@@ -329,6 +331,13 @@ sync_colibri_repo() {
 
 select_or_configure_model() {
   local current_model="${COLIBRI_MODEL:-}"
+  local gpu_list=""
+  gpu_list="$(detect_vulkan_gpus || true)"
+
+  log_info "Backend target: Vulkan | GPU rilevate (0,1,...,n): ${gpu_list:-nessuna}"
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    vulkaninfo --summary 2>/dev/null | grep -E "GPU[0-9]+:|deviceName|driverName" | head -n 12 || true
+  fi
 
   if [[ -n "$ARG_MODEL" ]]; then
     COLIBRI_MODEL="$ARG_MODEL"
@@ -337,11 +346,14 @@ select_or_configure_model() {
   fi
 
   if [[ -d "$INSTALL_DIR" ]]; then
-    log_info "Catalogo/stato modelli disponibile tramite Colibrì (backend Vulkan):"
+    log_info "Catalogo modelli Colibrì (nota: 'colibri setup --list' stampa la stima tabellare di Colibrì; il servizio userà Vulkan sulle GPU ${gpu_list:-0}):"
     (
       cd "$INSTALL_DIR"
-      VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name '*.json' 2>/dev/null | tr '\n' ':' | sed 's/:$//')"
-      export VK_ICD_FILENAMES
+      export COLIBRI_BACKEND="vulkan"
+      export COLIBRI_VULKAN_GPUS="${gpu_list:-0}"
+      export VK_VISIBLE_DEVICES="${gpu_list:-0}"
+      export GGML_VK_VISIBLE_DEVICES="${gpu_list:-0}"
+      export GGML_VULKAN_DEVICE="${gpu_list:-0}"
       python3 c/coli setup --list 2>/dev/null | head -n 35
     ) || true
   fi
@@ -383,7 +395,7 @@ write_env_and_service() {
   local icd_list=""
   icd_list="$(find /usr/share/vulkan/icd.d -name '*.json' 2>/dev/null | tr '\n' ':' | sed 's/:$//')"
 
-  log_info "Scrittura configurazione in ${ENV_FILE} (GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
+  log_info "Scrittura configurazione in ${ENV_FILE} (Backend: vulkan | GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
   run_cmd mkdir -p "$MODEL_DIR"
 
   local env_content
@@ -539,7 +551,7 @@ EOF
   run_cmd systemctl daemon-reload
   run_cmd systemctl enable "$SERVICE_NAME"
   run_cmd systemctl restart "$SERVICE_NAME"
-  log_ok "Servizio ${SERVICE_NAME} configurato e avviato."
+  log_ok "Servizio ${SERVICE_NAME} configurato e avviato su Vulkan."
 }
 
 do_install() {
