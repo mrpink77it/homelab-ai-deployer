@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+
 export LANG="C.UTF-8"
 export LC_ALL="C.UTF-8"
 export LANGUAGE="C.UTF-8"
@@ -26,7 +27,6 @@ ARG_MODEL=""
 ARG_MODEL_DIR=""
 ARG_PORT=""
 
-# Colori leggibili su terminale UTF-8
 C_RESET="\033[0m"
 C_BOLD="\033[1m"
 C_INFO="\033[36m"
@@ -53,7 +53,7 @@ run_cmd() {
 require_root() {
   if [[ "$EUID" -ne 0 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      log_warn "Esecuzione in simulazione senza root: alcuni check di sistema potrebbero essere limitati."
+      log_warn "Simulazione senza root: alcuni check di sistema potrebbero essere limitati."
       return 0
     fi
     log_err "Questo comando richiede i privilegi di root. Esegui con: sudo ./${SCRIPT_NAME} $*"
@@ -71,8 +71,13 @@ load_existing_env() {
     SERVER_PORT="${COLIBRI_PORT:-$SERVER_PORT}"
     SERVER_HOST="${COLIBRI_HOST:-$SERVER_HOST}"
   fi
-  [[ -n "$ARG_MODEL_DIR" ]] && MODEL_DIR="$ARG_MODEL_DIR"
-  [[ -n "$ARG_PORT" ]] && SERVER_PORT="$ARG_PORT"
+  if [[ -n "$ARG_MODEL_DIR" ]]; then
+    MODEL_DIR="$ARG_MODEL_DIR"
+  fi
+  if [[ -n "$ARG_PORT" ]]; then
+    SERVER_PORT="$ARG_PORT"
+  fi
+  return 0
 }
 
 show_help() {
@@ -84,36 +89,26 @@ Uso:
 
 Comandi:
   install          Installa dipendenze, driver/librerie Vulkan, imposta UTF-8,
-                   clona/compila Colibrì, rileva GPU (0,1,...,n) e crea il servizio systemd.
+                   clona Colibrì, rileva GPU (0,1,...,n) e crea il servizio systemd.
   --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU (0,1,...,n)
   reconfigure      senza reinstallare i pacchetti di sistema; riavvia il servizio.
-  update           Aggiorna il repository Colibrì, ricompila e riavvia il servizio.
-  remove           Rimuove il servizio systemd, i file di configurazione e opzionalmente dati/repo.
+  update           Aggiorna il repository Colibrì, riallinea e riavvia il servizio.
+  remove           Rimuove il servizio systemd, la configurazione e opzionalmente dati/repo.
   uninstall        Alias di 'remove'.
-  diagnose         Esegue diagnostica completa (UTF-8, Vulkan, hardware, repo, systemd, log).
+  diagnose         Diagnostica completa (UTF-8, Vulkan, hardware, repo, systemd, log).
   doctor           Alias di 'diagnose'.
   devices          Mostra dispositivi hardware (GPU Vulkan 0..N, CPU, RAM, dischi).
   hw               Alias di 'devices'.
-  debug            Abilita modalità debug e mostra diagnostica + log in tempo reale del servizio.
+  debug            Abilita modalità debug e mostra diagnostica + log in tempo reale.
   help, -h, --help Mostra questo messaggio.
 
 Opzioni:
   --simulate       Simula le operazioni senza modificare il sistema (alias: --dry-run).
   --dry-run        Simula le operazioni senza modificare il sistema.
-  --debug          Attiva output di debug dettagliato durante l'esecuzione.
+  --debug          Attiva output di debug dettagliato.
   --model ID       Specifica l'ID o il percorso del modello per il servizio.
   --model-dir DIR  Specifica la directory dei modelli.
   --port PORT      Specifica la porta di ascolto (default: ${SERVER_PORT}).
-
-Esempi:
-  sudo ./${SCRIPT_NAME} install
-  sudo ./${SCRIPT_NAME} --reconfigure --model qwen3-coder-30b-a3b
-  sudo ./${SCRIPT_NAME} devices
-  sudo ./${SCRIPT_NAME} diagnose
-  sudo ./${SCRIPT_NAME} update
-  sudo ./${SCRIPT_NAME} debug
-  ./${SCRIPT_NAME} install --simulate
-  sudo ./${SCRIPT_NAME} remove
 EOF
 }
 
@@ -124,7 +119,7 @@ check_os_distro() {
     local id_like="${ID_LIKE:-}"
     local id="${ID:-}"
     if [[ "$id" != "ubuntu" && "$id" != "debian" && "$id_like" != *"ubuntu"* && "$id_like" != *"debian"* ]]; then
-      log_warn "Distribuzione rilevata: '${PRETTY_NAME:-$id}'. Lo script è ottimizzato per Ubuntu e Debian."
+      log_warn "Distribuzione rilevata: '${PRETTY_NAME:-$id}'. Ottimizzato per Ubuntu e Debian."
     else
       log_info "Distribuzione compatibile rilevata: ${PRETTY_NAME:-$id}"
     fi
@@ -158,7 +153,7 @@ configure_utf8() {
 
 install_dependencies_and_vulkan() {
   require_root "install"
-  log_info "Aggiornamento indici APT e installazione dipendenze, librerie, tool e driver Vulkan..."
+  log_info "Installazione dipendenze, librerie, tool e driver Vulkan..."
 
   local pkgs=(
     build-essential
@@ -180,7 +175,6 @@ install_dependencies_and_vulkan() {
     vulkan-validationlayers
   )
 
-  # glslc è disponibile nei repository recenti di Ubuntu/Debian (es. shaderc / glslc)
   if apt-cache show glslc >/dev/null 2>&1; then
     pkgs+=(glslc)
   elif apt-cache show libshaderc-dev >/dev/null 2>&1; then
@@ -198,7 +192,6 @@ install_dependencies_and_vulkan() {
 }
 
 detect_vulkan_gpus() {
-  # Restituisce una stringa "0,1,...,n" escludendo dispositivi software (llvmpipe / lavapipe / swiftshader)
   local gpu_names=()
   if command -v vulkaninfo >/dev/null 2>&1; then
     while IFS= read -r line; do
@@ -210,7 +203,6 @@ detect_vulkan_gpus() {
     done < <(vulkaninfo --summary 2>/dev/null | grep -E "deviceName[[:space:]]*=" || true)
   fi
 
-  # Fallback via lspci se vulkaninfo non riporta nomi in ambienti parziali
   if [[ "${#gpu_names[@]}" -eq 0 ]] && command -v lspci >/dev/null 2>&1; then
     while IFS= read -r line; do
       gpu_names+=("$line")
@@ -233,21 +225,21 @@ detect_vulkan_gpus() {
 }
 
 print_devices_hw() {
-  echo "${C_BOLD}=== Dispositivi Hardware e GPU Vulkan ===${C_RESET}"
+  echo -e "${C_BOLD}=== Dispositivi Hardware e GPU Vulkan ===${C_RESET}"
   echo "Data: $(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "Locale: LANG=${LANG:-n/d} | LC_ALL=${LC_ALL:-n/d}"
   echo ""
 
-  echo "${C_BOLD}[CPU & Memoria]${C_RESET}"
+  echo -e "${C_BOLD}[CPU & Memoria]${C_RESET}"
   lscpu 2>/dev/null | grep -E "Model name|CPU\(s\):|Architecture:" || true
   free -h 2>/dev/null || true
   echo ""
 
-  echo "${C_BOLD}[Dischi & NVMe]${C_RESET}"
+  echo -e "${C_BOLD}[Dischi & NVMe]${C_RESET}"
   lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL 2>/dev/null || true
   echo ""
 
-  echo "${C_BOLD}[GPU Rilevate (PCI & Vulkan)]${C_RESET}"
+  echo -e "${C_BOLD}[GPU Rilevate (PCI & Vulkan)]${C_RESET}"
   if command -v lspci >/dev/null 2>&1; then
     lspci 2>/dev/null | grep -E -i "vga|3d|display" || true
   fi
@@ -259,11 +251,11 @@ print_devices_hw() {
     log_warn "vulkaninfo non installato. Esegui '${SCRIPT_NAME} install' per installare vulkan-tools."
   fi
 
-  local gpu_list
+  local gpu_list=""
   if gpu_list="$(detect_vulkan_gpus)"; then
     log_ok "Lista GPU assegnabili al servizio (0,1,...,n): ${gpu_list}"
   else
-    log_warn "Nessuna GPU hardware Vulkan rilevata automaticamente; verificare driver/ICD o pass-through GPU."
+    log_warn "Nessuna GPU hardware Vulkan rilevata automaticamente."
   fi
 }
 
@@ -306,10 +298,8 @@ select_or_configure_model() {
     read -r -p "Inserisci l'ID o il percorso del modello da usare [${current_model:-consigliato automatico}]: " input_model
     if [[ -n "$input_model" ]]; then
       COLIBRI_MODEL="$input_model"
-    elif [[ -n "$current_model" ]]; then
-      COLIBRI_MODEL="$current_model"
     else
-      COLIBRI_MODEL=""
+      COLIBRI_MODEL="$current_model"
     fi
 
     read -r -p "Directory modelli [${MODEL_DIR}]: " input_dir
@@ -322,8 +312,9 @@ select_or_configure_model() {
       SERVER_PORT="$input_port"
     fi
   else
-    COLIBRI_MODEL="${current_model:-}"
+    COLIBRI_MODEL="$current_model"
   fi
+  return 0
 }
 
 write_env_and_service() {
@@ -337,7 +328,6 @@ write_env_and_service() {
   fi
 
   log_info "Scrittura configurazione in ${ENV_FILE} (GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
-
   run_cmd "mkdir -p \"${MODEL_DIR}\""
 
   local env_content
@@ -384,14 +374,12 @@ fi
 cd "${COLIBRI_INSTALL_DIR:-/opt/colibri}"
 mkdir -p "${COLIBRI_MODEL_DIR:-/var/lib/colibri/models}"
 
-# Esporta la lista GPU 0,1,...,n per eventuali variabili d'ambiente compatibili
 if [[ -n "${COLIBRI_GPU_LIST:-}" ]]; then
   export COLIBRI_VULKAN_GPUS="${COLIBRI_GPU_LIST}"
   export VK_VISIBLE_DEVICES="${COLIBRI_GPU_LIST}"
   export GGML_VK_VISIBLE_DEVICES="${COLIBRI_GPU_LIST}"
 fi
 
-# Avvia o serve tramite Colibrì CLI / start-here
 if [[ -f "c/coli" ]]; then
   if [[ -n "${COLIBRI_MODEL:-}" ]]; then
     exec python3 c/coli serve --backend vulkan --model "${COLIBRI_MODEL}" --model-dir "${COLIBRI_MODEL_DIR}" --host "${COLIBRI_HOST:-127.0.0.1}" --port "${COLIBRI_PORT:-8080}"
@@ -465,7 +453,7 @@ do_install() {
   sync_colibri_repo
   select_or_configure_model
   write_env_and_service
-  log_ok "Installazione completata. Stato servizio:"
+  log_ok "Installazione completata."
   run_cmd "systemctl status ${SERVICE_NAME} --no-pager || true"
 }
 
@@ -475,7 +463,7 @@ do_reconfigure() {
   configure_utf8
   select_or_configure_model
   write_env_and_service
-  log_ok "Riconfigurazione completata (--reconfigure) con GPU aggiornate."
+  log_ok "Riconfigurazione completata (--reconfigure)."
 }
 
 do_update() {
@@ -485,7 +473,7 @@ do_update() {
   sync_colibri_repo
 
   if [[ -x "${INSTALL_DIR}/start-here.sh" && "$DRY_RUN" -eq 0 ]]; then
-    log_info "Verifica/build motore Colibrì tramite ./start-here.sh --backend vulkan..."
+    log_info "Verifica motore Colibrì tramite ./start-here.sh..."
     (cd "$INSTALL_DIR" && ./start-here.sh --backend vulkan --help >/dev/null 2>&1 || true)
   fi
 
@@ -522,7 +510,7 @@ do_remove() {
 
 do_diagnose() {
   load_existing_env
-  echo "${C_BOLD}=== Diagnostica Colibrì ===${C_RESET}"
+  echo -e "${C_BOLD}=== Diagnostica Colibrì ===${C_RESET}"
   echo "1. Locale / UTF-8:"
   echo "   LANG=${LANG:-non impostato} | LC_ALL=${LC_ALL:-non impostato} | PYTHONIOENCODING=${PYTHONIOENCODING:-non impostato}"
   locale -a 2>/dev/null | grep -E -i "utf-8|utf8" | head -n 10 || true
@@ -539,7 +527,7 @@ do_diagnose() {
   echo ""
 
   echo "3. GPU & Vulkan:"
-  local gpu_list
+  local gpu_list=""
   if gpu_list="$(detect_vulkan_gpus)"; then
     echo "   [OK] GPU Vulkan rilevate (0,1,...,n): ${gpu_list}"
   else
@@ -576,9 +564,6 @@ do_debug() {
   fi
 }
 
-# ==============================================================================
-# Parsing argomenti
-# ==============================================================================
 while [[ $# -gt 0 ]]; do
   case "$1" in
     install|--reconfigure|reconfigure|update|remove|uninstall|diagnose|doctor|devices|hw|debug)
