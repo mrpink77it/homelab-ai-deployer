@@ -2,8 +2,7 @@
 set -u
 
 # ==============================================================================
-# Proxmox RAMDisk Orchestrator Installer + Unsloth RAMDisk & Boot Restore
-# Percorso target: proxmox-ramdisk/install-ramdisk-orchestrator_2.sh
+# Proxmox RAM-Disk 
 # ==============================================================================
 
 LXC_CONF_DIR="/etc/pve/lxc/"
