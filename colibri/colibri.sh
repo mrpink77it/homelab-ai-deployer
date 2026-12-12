@@ -34,8 +34,6 @@ MODEL_DIR="${COLIBRI_MODEL_DIR:-/var/lib/colibri/models}"
 RUN_USER="${COLIBRI_USER:-root}"
 SERVER_PORT="${COLIBRI_PORT:-8080}"
 SERVER_HOST="${COLIBRI_HOST:-127.0.0.1}"
-# 0 = nessuna scadenza temporale (attende finché il download/setup completa ed espone le API)
-API_WAIT_TIMEOUT="${COLIBRI_API_TIMEOUT:-0}"
 
 DRY_RUN=0
 DEBUG_MODE=0
@@ -117,9 +115,9 @@ Uso:
   sudo ./${SCRIPT_NAME} [COMANDO] [OPZIONI]
 
 Comandi:
-  install          Installa dipendenze, stack Vulkan, imposta SOLO en_US.UTF-8,
-                   clona Colibrì, rileva GPU Vulkan (0,1,...,n), esegue setup/avvio
-                   con monitoraggio rete finché le API sono su localhost e crea il servizio.
+  install          Installa servizi, dipendenze e stack Vulkan, imposta SOLO en_US.UTF-8,
+                   clona Colibrì, rileva GPU Vulkan (0,1,...,n), configura systemd e avvia
+                   il setup di Colibrì (da interrompere con CTRL+C quando appare il monitor API).
   --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU Vulkan (0,1,...,n).
   reconfigure      Alias di --reconfigure.
   update           Aggiorna il repository Colibrì, riallinea e riavvia il servizio.
@@ -136,7 +134,7 @@ Opzioni:
   --simulate       Simula le operazioni senza modificare il sistema (alias: --dry-run).
   --dry-run        Simula le operazioni senza modificare il sistema.
   --debug          Attiva output di debug dettagliato.
-  --model ID_O_DIR Specifica l'ID modello o il percorso directory del modello.
+  --model ID_O_DIR Specifica l'ID o il percorso directory del modello.
   --model-dir DIR  Specifica la directory base dei modelli.
   --port PORT      Specifica la porta di ascolto su localhost (default: ${SERVER_PORT}).
 EOF
@@ -191,7 +189,7 @@ configure_en_us_utf8() {
 
 install_dependencies_and_vulkan() {
   require_root "install"
-  log_info "Installazione dipendenze, librerie, tool e driver Vulkan..."
+  log_info "Installazione servizi, dipendenze, librerie, tool e driver Vulkan..."
 
   local pkgs=(
     build-essential
@@ -226,7 +224,7 @@ install_dependencies_and_vulkan() {
     run_cmd usermod -aG video,render "$RUN_USER" || true
   fi
 
-  log_ok "Dipendenze e stack Vulkan installati."
+  log_ok "Servizi, dipendenze e stack Vulkan installati."
 }
 
 detect_vulkan_gpus() {
@@ -331,7 +329,6 @@ sync_colibri_repo() {
 }
 
 read_net_totals() {
-  # Somma byte RX e TX di tutte le interfacce non loopback da /proc/net/dev
   awk -F'[: ]+' '
     NR > 2 && $2 != "" && $2 != "lo" {
       rx += $3
@@ -365,49 +362,65 @@ format_bytes_total() {
   '
 }
 
-is_localhost_api_ready() {
-  local host="$1"
-  local port="$2"
-
-  if curl -fsS --max-time 2 "http://${host}:${port}/v1/models" >/dev/null 2>&1 || \
-     curl -fsS --max-time 2 "http://${host}:${port}/health" >/dev/null 2>&1 || \
-     curl -fsS --max-time 2 "http://${host}:${port}/" >/dev/null 2>&1; then
-    return 0
-  fi
-
-  if python3 - "$host" "$port" <<'PY' >/dev/null 2>&1
-import socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.settimeout(1.5)
-try:
-    s.connect((sys.argv[1], int(sys.argv[2])))
-    sys.exit(0)
-except Exception:
-    sys.exit(1)
-finally:
-    s.close()
-PY
-  then
-    return 0
-  fi
-
-  return 1
-}
-
-run_setup_and_wait_localhost_api() {
+print_setup_banner_and_run() {
   local gpu_list="$1"
   local icd_list="$2"
 
+  printf "\n%b========================================================================%b\n" "$C_WARN" "$C_RESET"
+  printf "%b   ISTRUZIONI SETUP COLIBRI - LEGGI PRIMA DELL'AVVIO DEL SETUP%b\n" "$C_BOLD" "$C_RESET"
+  printf "%b========================================================================%b\n" "$C_WARN" "$C_RESET"
+  printf "  1. Ora parte il setup di Colibrì (download e preparazione modello).\n"
+  printf "  2. Attendi finché il setup completa e compare il MONITOR ONLINE con le\n"
+  printf "     informazioni del server e delle API su %s:%s.\n" "$SERVER_HOST" "$SERVER_PORT"
+  printf "  3. Appena vedi quel monitor online, INTERROMPI con %bCTRL+C%b.\n" "$C_BOLD" "$C_RESET"
+  printf "  4. Poi RIAVVIA il sistema (%breboot%b): troverai ambiente, locale\n" "$C_BOLD" "$C_RESET"
+  printf "     en_US.UTF-8, GPU Vulkan (%s) e servizio systemd già configurati.\n" "${gpu_list:-0}"
+  printf "%b========================================================================%b\n\n" "$C_WARN" "$C_RESET"
+
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_warn "[SIMULAZIONE] Eseguirebbe setup/avvio di Colibrì e monitorerebbe il traffico di rete finché le API rispondono su http://${SERVER_HOST}:${SERVER_PORT}."
+    log_warn "[SIMULAZIONE] Lancerebbe 'python3 c/coli setup' e attenderebbe l'interruzione dell'utente con CTRL+C."
     return 0
   fi
 
-  log_info "Avvio setup/download modello e attesa API su http://${SERVER_HOST}:${SERVER_PORT} (attesa illimitata in base alla banda; CTRL+C per interrompere)..."
+  local prev_rx=0 prev_tx=0
+  read -r prev_rx prev_tx < <(read_net_totals)
+  local start_rx="$prev_rx" start_tx="$prev_tx"
+  local monitor_pid=""
 
-  local bg_log="/tmp/colibri-setup-bootstrap.log"
-  : > "$bg_log"
+  (
+    local interval=5
+    local elapsed=0
+    while true; do
+      sleep "$interval"
+      elapsed=$((elapsed + interval))
+      local curr_rx=0 curr_tx=0
+      read -r curr_rx curr_tx < <(read_net_totals)
+      local delta_rx=$((curr_rx - prev_rx))
+      local delta_tx=$((curr_tx - prev_tx))
+      (( delta_rx < 0 )) && delta_rx=0
+      (( delta_tx < 0 )) && delta_tx=0
+      local rate_rx=$((delta_rx / interval))
+      local rate_tx=$((delta_tx / interval))
+      local session_rx=$((curr_rx - start_rx))
+      local session_tx=$((curr_tx - start_tx))
+      (( session_rx < 0 )) && session_rx=0
+      (( session_tx < 0 )) && session_tx=0
 
+      printf "\n%b[RETE]%b %ds | RX: %s (tot: %s) | TX: %s (tot: %s) -> CTRL+C quando appare il monitor API\n" \
+        "$C_INFO" "$C_RESET" \
+        "$elapsed" \
+        "$(format_bytes_rate "$rate_rx")" "$(format_bytes_total "$session_rx")" \
+        "$(format_bytes_rate "$rate_tx")" "$(format_bytes_total "$session_tx")"
+
+      prev_rx="$curr_rx"
+      prev_tx="$curr_tx"
+    done
+  ) &
+  monitor_pid=$!
+
+  trap 'kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true' INT TERM EXIT
+
+  set +e
   (
     cd "$INSTALL_DIR"
     export COLIBRI_BACKEND="vulkan"
@@ -419,74 +432,23 @@ run_setup_and_wait_localhost_api() {
     [[ -n "${COLIBRI_MODEL:-}" ]] && export COLI_MODEL="${COLIBRI_MODEL}"
 
     if [[ -n "${COLIBRI_MODEL:-}" ]]; then
-      exec python3 c/coli serve --gpu "${gpu_list:-0}" --model "${COLIBRI_MODEL}" >>"$bg_log" 2>&1
+      python3 c/coli setup --model "${COLIBRI_MODEL}"
     else
-      exec python3 c/coli setup >>"$bg_log" 2>&1
+      python3 c/coli setup
     fi
-  ) &
-  local bg_pid=$!
+  )
+  local setup_rc=$?
+  set -e
 
-  local interval=3
-  local elapsed=0
-  local ready=0
-  local prev_rx=0 prev_tx=0
-  read -r prev_rx prev_tx < <(read_net_totals)
-  local start_rx="$prev_rx" start_tx="$prev_tx"
+  kill "$monitor_pid" 2>/dev/null || true
+  wait "$monitor_pid" 2>/dev/null || true
+  trap - INT TERM EXIT
 
-  while true; do
-    if is_localhost_api_ready "$SERVER_HOST" "$SERVER_PORT"; then
-      ready=1
-      break
-    fi
-
-    if ! kill -0 "$bg_pid" 2>/dev/null; then
-      wait "$bg_pid" 2>/dev/null || true
-      break
-    fi
-
-    sleep "$interval"
-    elapsed=$((elapsed + interval))
-
-    local curr_rx=0 curr_tx=0
-    read -r curr_rx curr_tx < <(read_net_totals)
-    local delta_rx=$((curr_rx - prev_rx))
-    local delta_tx=$((curr_tx - prev_tx))
-    (( delta_rx < 0 )) && delta_rx=0
-    (( delta_tx < 0 )) && delta_tx=0
-    local rate_rx=$((delta_rx / interval))
-    local rate_tx=$((delta_tx / interval))
-    local session_rx=$((curr_rx - start_rx))
-    local session_tx=$((curr_tx - start_tx))
-    (( session_rx < 0 )) && session_rx=0
-    (( session_tx < 0 )) && session_tx=0
-
-    printf "%b[RETE / ATTESA]%b %ds | RX: %s (tot sessione: %s) | TX: %s (tot sessione: %s) -> in attesa di %s:%s\n" \
-      "$C_INFO" "$C_RESET" \
-      "$elapsed" \
-      "$(format_bytes_rate "$rate_rx")" "$(format_bytes_total "$session_rx")" \
-      "$(format_bytes_rate "$rate_tx")" "$(format_bytes_total "$session_tx")" \
-      "$SERVER_HOST" "$SERVER_PORT"
-
-    prev_rx="$curr_rx"
-    prev_tx="$curr_tx"
-
-    if [[ "$API_WAIT_TIMEOUT" -gt 0 && "$elapsed" -ge "$API_WAIT_TIMEOUT" ]]; then
-      break
-    fi
-  done
-
-  if [[ "$ready" -eq 1 ]]; then
-    log_ok "API attive su http://${SERVER_HOST}:${SERVER_PORT}! Chiusura processo di bootstrap per avviare il servizio systemd..."
-    kill "$bg_pid" 2>/dev/null || true
-    wait "$bg_pid" 2>/dev/null || true
-    return 0
+  if [[ "$setup_rc" -eq 130 ]]; then
+    log_ok "Setup interrotto dall'utente con CTRL+C. Ora esegui 'reboot' per riavviare e usare l'ambiente configurato."
+  else
+    log_info "Setup Colibrì terminato (codice uscita: ${setup_rc}). Riavvia il sistema con 'reboot' se il monitor API era già comparso."
   fi
-
-  log_warn "Processo di setup/avvio terminato prima dell'esposizione API su http://${SERVER_HOST}:${SERVER_PORT}. Ultimi log:"
-  tail -n 25 "$bg_log" 2>/dev/null || true
-  kill "$bg_pid" 2>/dev/null || true
-  wait "$bg_pid" 2>/dev/null || true
-  return 0
 }
 
 select_or_configure_model() {
@@ -502,29 +464,13 @@ select_or_configure_model() {
   if [[ -n "$ARG_MODEL" ]]; then
     COLIBRI_MODEL="$ARG_MODEL"
     log_info "Modello impostato da riga di comando: ${COLIBRI_MODEL}"
-    return 0
   fi
 
-  if [[ -d "$INSTALL_DIR" ]]; then
-    log_info "Catalogo modelli Colibrì (stima tabellare di riferimento; il servizio userà Vulkan sulle GPU ${gpu_list:-0}):"
-    (
-      cd "$INSTALL_DIR"
-      export COLIBRI_BACKEND="vulkan"
-      export COLIBRI_VULKAN_GPUS="${gpu_list:-0}"
-      export VK_VISIBLE_DEVICES="${gpu_list:-0}"
-      export GGML_VK_VISIBLE_DEVICES="${gpu_list:-0}"
-      export GGML_VULKAN_DEVICE="${gpu_list:-0}"
-      python3 c/coli setup --list 2>/dev/null | head -n 35
-    ) || true
-  fi
-
-  if [[ -t 0 && "$DRY_RUN" -eq 0 ]]; then
+  if [[ -t 0 && "$DRY_RUN" -eq 0 && -z "$ARG_MODEL" ]]; then
     echo ""
-    read -r -p "Inserisci l'ID o il percorso directory del modello da usare [${current_model:-lascia vuoto per setup automatico}]: " input_model
+    read -r -p "ID o percorso modello opzionale per il servizio [${current_model:-lascia vuoto per scelta durante setup}]: " input_model
     if [[ -n "$input_model" ]]; then
       COLIBRI_MODEL="$input_model"
-    else
-      COLIBRI_MODEL="$current_model"
     fi
 
     read -r -p "Directory modelli [${MODEL_DIR}]: " input_dir
@@ -536,8 +482,6 @@ select_or_configure_model() {
     if [[ -n "$input_port" ]]; then
       SERVER_PORT="$input_port"
     fi
-  else
-    COLIBRI_MODEL="$current_model"
   fi
   return 0
 }
@@ -554,8 +498,6 @@ write_env_and_service() {
 
   local icd_list=""
   icd_list="$(find /usr/share/vulkan/icd.d -name '*.json' 2>/dev/null | tr '\n' ':' | sed 's/:$//')"
-
-  run_setup_and_wait_localhost_api "$gpu_list" "$icd_list"
 
   log_info "Scrittura configurazione in ${ENV_FILE} (Backend: vulkan | GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
   run_cmd mkdir -p "$MODEL_DIR"
@@ -714,8 +656,9 @@ EOF
 
   run_cmd systemctl daemon-reload
   run_cmd systemctl enable "$SERVICE_NAME"
-  run_cmd systemctl restart "$SERVICE_NAME"
-  log_ok "Servizio ${SERVICE_NAME} configurato e avviato su Vulkan."
+  log_ok "Servizio ${SERVICE_NAME} configurato e abilitato (verrà avviato al riavvio o dopo il setup)."
+
+  print_setup_banner_and_run "$gpu_list" "$icd_list"
 }
 
 do_install() {
@@ -727,8 +670,7 @@ do_install() {
   sync_colibri_repo
   select_or_configure_model
   write_env_and_service
-  log_ok "Installazione completata."
-  run_cmd systemctl status "$SERVICE_NAME" --no-pager || true
+  log_ok "Procedura completata. Riavvia con 'reboot' per avviare l'ambiente configurato."
 }
 
 do_reconfigure() {
@@ -746,7 +688,7 @@ do_update() {
   configure_en_us_utf8
   sync_colibri_repo
   write_env_and_service
-  log_ok "Motore Colibrì aggiornato e riavviato."
+  log_ok "Motore Colibrì aggiornato e configurazione riallineata."
 }
 
 do_remove() {
