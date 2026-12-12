@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Script: purge-homelab-ai.sh
-# Versione: 1.0.0
-# Descrizione: Disinstallazione profonda ("Piallatore Estremo") suite Homelab AI
-# Rilevamento: Servizi AI, Web Server, Dipendenze Hardware (NVIDIA/AMD/CPU)
-# ==============================================================================
 
 set -euo pipefail
 
