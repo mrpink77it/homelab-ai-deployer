@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-
 SERVICE_NAME="${SERVICE_NAME:-colibri}"
 APP_DIR="${APP_DIR:-/opt/colibri}"
 RUN_USER="${RUN_USER:-$(whoami)}"          # utente con cui far girare l'app
