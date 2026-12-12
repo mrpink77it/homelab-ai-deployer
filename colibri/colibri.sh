@@ -34,6 +34,7 @@ MODEL_DIR="${COLIBRI_MODEL_DIR:-/var/lib/colibri/models}"
 RUN_USER="${COLIBRI_USER:-root}"
 SERVER_PORT="${COLIBRI_PORT:-8080}"
 SERVER_HOST="${COLIBRI_HOST:-127.0.0.1}"
+API_WAIT_TIMEOUT="${COLIBRI_API_TIMEOUT:-300}"
 
 DRY_RUN=0
 DEBUG_MODE=0
@@ -109,16 +110,16 @@ load_existing_env() {
 }
 
 show_help() {
+  printf "%bColibrì Persistent Service Manager (Ubuntu / Debian - Vulkan Multi-GPU en_US.UTF-8)%b\n\n" "$C_BOLD" "$C_RESET"
   cat <<EOF
-${C_BOLD}Colibrì Persistent Service Manager (Ubuntu / Debian - Vulkan Multi-GPU en_US.UTF-8)${C_RESET}
-
 Uso:
   sudo ./${SCRIPT_NAME} [COMANDO] [OPZIONI]
 
 Comandi:
-  install          Installa dipendenze, driver/librerie Vulkan, imposta SOLO en_US.UTF-8,
-                   clona Colibrì, rileva GPU Vulkan (0,1,...,n), scarica/configura modello e crea il servizio.
-  --reconfigure    Riconfigura/scarica modello, directory modelli, porta e lista GPU Vulkan (0,1,...,n).
+  install          Installa dipendenze, stack Vulkan, imposta SOLO en_US.UTF-8,
+                   clona Colibrì, rileva GPU Vulkan (0,1,...,n), esegue setup/avvio
+                   attendendo le API su localhost e crea il servizio systemd.
+  --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU Vulkan (0,1,...,n).
   reconfigure      Alias di --reconfigure.
   update           Aggiorna il repository Colibrì, riallinea e riavvia il servizio.
   remove           Rimuove il servizio systemd, la configurazione e opzionalmente dati/repo.
@@ -134,9 +135,9 @@ Opzioni:
   --simulate       Simula le operazioni senza modificare il sistema (alias: --dry-run).
   --dry-run        Simula le operazioni senza modificare il sistema.
   --debug          Attiva output di debug dettagliato.
-  --model ID_O_DIR Specifica l'ID modello da scaricare o il percorso directory di un modello esistente.
+  --model ID_O_DIR Specifica l'ID modello o il percorso directory del modello.
   --model-dir DIR  Specifica la directory base dei modelli.
-  --port PORT      Specifica la porta di ascolto (default: ${SERVER_PORT}).
+  --port PORT      Specifica la porta di ascolto su localhost (default: ${SERVER_PORT}).
 EOF
 }
 
@@ -272,21 +273,21 @@ detect_vulkan_gpus() {
 }
 
 print_devices_hw() {
-  echo -e "${C_BOLD}=== Dispositivi Hardware e GPU Vulkan ===${C_RESET}"
+  printf "%b=== Dispositivi Hardware e GPU Vulkan ===%b\n" "$C_BOLD" "$C_RESET"
   echo "Data: $(date '+%Y-%m-%d %H:%M:%S %Z')"
   echo "Locale: LANG=${LANG:-n/d} | LC_ALL=${LC_ALL:-n/d}"
   echo ""
 
-  echo -e "${C_BOLD}[CPU & Memoria]${C_RESET}"
+  printf "%b[CPU & Memoria]%b\n" "$C_BOLD" "$C_RESET"
   lscpu 2>/dev/null | grep -E "Model name|CPU\(s\):|Architecture:" || true
   free -h 2>/dev/null || true
   echo ""
 
-  echo -e "${C_BOLD}[Dischi & NVMe]${C_RESET}"
+  printf "%b[Dischi & NVMe]%b\n" "$C_BOLD" "$C_RESET"
   lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL 2>/dev/null || true
   echo ""
 
-  echo -e "${C_BOLD}[GPU Rilevate (PCI & Vulkan)]${C_RESET}"
+  printf "%b[GPU Rilevate (PCI & Vulkan)]%b\n" "$C_BOLD" "$C_RESET"
   if command -v lspci >/dev/null 2>&1; then
     lspci 2>/dev/null | grep -E -i "vga|3d|display" || true
   fi
@@ -328,68 +329,99 @@ sync_colibri_repo() {
   log_ok "Repository Colibrì pronto in ${INSTALL_DIR}."
 }
 
-resolve_or_download_model() {
-  local target_input="$1"
-  mkdir -p "$MODEL_DIR"
+is_localhost_api_ready() {
+  local host="$1"
+  local port="$2"
 
-  if [[ -z "$target_input" ]]; then
-    COLIBRI_MODEL=""
+  if curl -fsS --max-time 2 "http://${host}:${port}/v1/models" >/dev/null 2>&1 || \
+     curl -fsS --max-time 2 "http://${host}:${port}/health" >/dev/null 2>&1 || \
+     curl -fsS --max-time 2 "http://${host}:${port}/" >/dev/null 2>&1; then
     return 0
   fi
 
-  # Se l'utente ha passato un percorso esistente (directory o file)
-  if [[ -e "$target_input" ]]; then
-    COLIBRI_MODEL="$target_input"
-    log_ok "Trovato percorso modello esistente: ${COLIBRI_MODEL}"
+  if python3 - "$host" "$port" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.5)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+  then
     return 0
   fi
 
-  # Se esiste già una sottocartella con quel nome dentro MODEL_DIR
-  if [[ -d "${MODEL_DIR}/${target_input}" ]]; then
-    COLIBRI_MODEL="${MODEL_DIR}/${target_input}"
-    log_ok "Trovata directory modello esistente: ${COLIBRI_MODEL}"
-    return 0
-  fi
+  return 1
+}
 
-  # Altrimenti prova a scaricare/configurare il modello tramite Colibrì setup e attende il completamento
-  log_info "Avvio download/setup del modello '${target_input}' (attendi il completamento)..."
+run_setup_and_wait_localhost_api() {
+  local gpu_list="$1"
+  local icd_list="$2"
+
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_warn "[SIMULAZIONE] Scaricherebbe/preparerebbe il modello '${target_input}' in ${MODEL_DIR}/${target_input}"
-    COLIBRI_MODEL="${MODEL_DIR}/${target_input}"
+    log_warn "[SIMULAZIONE] Eseguirebbe setup/avvio di Colibrì e attenderebbe l'esposizione API su http://${SERVER_HOST}:${SERVER_PORT}."
     return 0
   fi
+
+  log_info "Avvio procedura di setup/avvio Colibrì e attesa esposizione API su http://${SERVER_HOST}:${SERVER_PORT} (timeout ${API_WAIT_TIMEOUT}s)..."
+
+  local bg_log="/tmp/colibri-setup-bootstrap.log"
+  : > "$bg_log"
 
   (
     cd "$INSTALL_DIR"
-    if python3 c/coli setup --help 2>&1 | grep -q -- "--model-dir"; then
-      python3 c/coli setup "$target_input" --model-dir "$MODEL_DIR"
-    elif python3 c/coli setup --help 2>&1 | grep -q -- "--dir"; then
-      python3 c/coli setup "$target_input" --dir "$MODEL_DIR"
-    else
-      python3 c/coli setup "$target_input"
-    fi
-  )
+    export COLIBRI_BACKEND="vulkan"
+    export COLIBRI_VULKAN_GPUS="${gpu_list:-0}"
+    export VK_VISIBLE_DEVICES="${gpu_list:-0}"
+    export GGML_VK_VISIBLE_DEVICES="${gpu_list:-0}"
+    export GGML_VULKAN_DEVICE="${gpu_list:-0}"
+    [[ -n "$icd_list" ]] && export VK_ICD_FILENAMES="$icd_list"
+    [[ -n "${COLIBRI_MODEL:-}" ]] && export COLI_MODEL="${COLIBRI_MODEL}"
 
-  # Cerca la directory creata per il modello
-  if [[ -d "${MODEL_DIR}/${target_input}" ]]; then
-    COLIBRI_MODEL="${MODEL_DIR}/${target_input}"
-  elif [[ -d "${INSTALL_DIR}/${target_input}" ]]; then
-    COLIBRI_MODEL="${INSTALL_DIR}/${target_input}"
-  else
-    local found_dir
-    found_dir="$(find "$MODEL_DIR" "$INSTALL_DIR" -maxdepth 3 -iname "*${target_input}*" -type d 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$found_dir" ]]; then
-      COLIBRI_MODEL="$found_dir"
+    if [[ -n "${COLIBRI_MODEL:-}" ]]; then
+      exec python3 c/coli serve --gpu "${gpu_list:-0}" --model "${COLIBRI_MODEL}" >>"$bg_log" 2>&1
     else
-      COLIBRI_MODEL="${MODEL_DIR}/${target_input}"
+      exec python3 c/coli setup >>"$bg_log" 2>&1
     fi
+  ) &
+  local bg_pid=$!
+
+  local elapsed=0
+  local ready=0
+  while (( elapsed < API_WAIT_TIMEOUT )); do
+    if is_localhost_api_ready "$SERVER_HOST" "$SERVER_PORT"; then
+      ready=1
+      break
+    fi
+
+    if ! kill -0 "$bg_pid" 2>/dev/null; then
+      wait "$bg_pid" 2>/dev/null || true
+      break
+    fi
+
+    sleep 2
+    elapsed=$((elapsed + 2))
+    if (( elapsed % 10 == 0 )); then
+      log_info "In attesa delle API su http://${SERVER_HOST}:${SERVER_PORT}... (${elapsed}s/${API_WAIT_TIMEOUT}s)"
+    fi
+  done
+
+  if [[ "$ready" -eq 1 ]]; then
+    log_ok "API attive e raggiungibili su http://${SERVER_HOST}:${SERVER_PORT}! Arresto processo temporaneo di bootstrap per passare al servizio systemd..."
+    kill "$bg_pid" 2>/dev/null || true
+    wait "$bg_pid" 2>/dev/null || true
+    return 0
   fi
 
-  if [[ -e "$COLIBRI_MODEL" ]]; then
-    log_ok "Modello pronto in: ${COLIBRI_MODEL}"
-  else
-    log_warn "Setup completato ma directory '${COLIBRI_MODEL}' non rilevata automaticamente. Verifica il percorso con --reconfigure --model <PERCORSO_MODELLO>."
-  fi
+  log_warn "API non ancora esposte su http://${SERVER_HOST}:${SERVER_PORT} entro ${API_WAIT_TIMEOUT}s (o processo terminato). Ultimi log di bootstrap:"
+  tail -n 25 "$bg_log" 2>/dev/null || true
+  kill "$bg_pid" 2>/dev/null || true
+  wait "$bg_pid" 2>/dev/null || true
+  return 0
 }
 
 select_or_configure_model() {
@@ -403,7 +435,8 @@ select_or_configure_model() {
   fi
 
   if [[ -n "$ARG_MODEL" ]]; then
-    resolve_or_download_model "$ARG_MODEL"
+    COLIBRI_MODEL="$ARG_MODEL"
+    log_info "Modello impostato da riga di comando: ${COLIBRI_MODEL}"
     return 0
   fi
 
@@ -422,9 +455,9 @@ select_or_configure_model() {
 
   if [[ -t 0 && "$DRY_RUN" -eq 0 ]]; then
     echo ""
-    read -r -p "Inserisci l'ID modello da scaricare o il percorso directory esistente [${current_model:-lascia vuoto per configurare dopo}]: " input_model
+    read -r -p "Inserisci l'ID o il percorso directory del modello da usare [${current_model:-lascia vuoto per setup automatico}]: " input_model
     if [[ -n "$input_model" ]]; then
-      resolve_or_download_model "$input_model"
+      COLIBRI_MODEL="$input_model"
     else
       COLIBRI_MODEL="$current_model"
     fi
@@ -439,7 +472,7 @@ select_or_configure_model() {
       SERVER_PORT="$input_port"
     fi
   else
-    resolve_or_download_model "$current_model"
+    COLIBRI_MODEL="$current_model"
   fi
   return 0
 }
@@ -456,6 +489,8 @@ write_env_and_service() {
 
   local icd_list=""
   icd_list="$(find /usr/share/vulkan/icd.d -name '*.json' 2>/dev/null | tr '\n' ':' | sed 's/:$//')"
+
+  run_setup_and_wait_localhost_api "$gpu_list" "$icd_list"
 
   log_info "Scrittura configurazione in ${ENV_FILE} (Backend: vulkan | GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
   run_cmd mkdir -p "$MODEL_DIR"
@@ -545,13 +580,10 @@ if [[ -n "${COLIBRI_MODEL:-}" ]]; then
   export COLI_MODEL="${COLIBRI_MODEL}"
 fi
 
-if [[ -z "${COLI_MODEL:-}" || ! -e "${COLI_MODEL}" ]]; then
-  echo "Errore: directory modello non configurata o inesistente ('${COLI_MODEL:-vuoto}')." >&2
-  echo "Esegui: sudo ./colibri.sh --reconfigure --model <PERCORSO_O_ID_MODELLO>" >&2
-  exit 1
+args=(serve --gpu "${COLIBRI_GPU_LIST:-0}")
+if [[ -n "${COLI_MODEL:-}" ]]; then
+  args+=(--model "${COLI_MODEL}")
 fi
-
-args=(serve --gpu "${COLIBRI_GPU_LIST:-0}" --model "${COLI_MODEL}")
 
 if [[ -f "c/coli" ]]; then
   exec python3 c/coli "${args[@]}"
@@ -617,13 +649,8 @@ EOF
 
   run_cmd systemctl daemon-reload
   run_cmd systemctl enable "$SERVICE_NAME"
-
-  if [[ -n "${COLIBRI_MODEL:-}" && -e "${COLIBRI_MODEL}" ]]; then
-    run_cmd systemctl restart "$SERVICE_NAME"
-    log_ok "Servizio ${SERVICE_NAME} configurato e avviato su Vulkan."
-  else
-    log_warn "Modello non ancora presente: servizio abilitato ma non avviato per evitare loop di riavvio. Usa: sudo ./colibri.sh --reconfigure --model <PERCORSO_MODELLO>"
-  fi
+  run_cmd systemctl restart "$SERVICE_NAME"
+  log_ok "Servizio ${SERVICE_NAME} configurato e avviato su Vulkan."
 }
 
 do_install() {
@@ -636,9 +663,7 @@ do_install() {
   select_or_configure_model
   write_env_and_service
   log_ok "Installazione completata."
-  if [[ -n "${COLIBRI_MODEL:-}" && -e "${COLIBRI_MODEL}" ]]; then
-    run_cmd systemctl status "$SERVICE_NAME" --no-pager || true
-  fi
+  run_cmd systemctl status "$SERVICE_NAME" --no-pager || true
 }
 
 do_reconfigure() {
@@ -656,7 +681,7 @@ do_update() {
   configure_en_us_utf8
   sync_colibri_repo
   write_env_and_service
-  log_ok "Motore Colibrì aggiornato e configurazione riallineata."
+  log_ok "Motore Colibrì aggiornato e riavviato."
 }
 
 do_remove() {
@@ -688,7 +713,7 @@ do_remove() {
 
 do_diagnose() {
   load_existing_env
-  echo -e "${C_BOLD}=== Diagnostica Colibrì ===${C_RESET}"
+  printf "%b=== Diagnostica Colibrì ===%b\n" "$C_BOLD" "$C_RESET"
   echo "1. Locale (solo en_US.UTF-8):"
   echo "   LANG=${LANG:-non impostato} | LC_ALL=${LC_ALL:-non impostato} | LANGUAGE=${LANGUAGE:-non impostato}"
   locale -a 2>/dev/null | grep -i "en_us.utf-8" || true
@@ -716,7 +741,7 @@ do_diagnose() {
   echo "4. Repository & Configurazione:"
   echo "   INSTALL_DIR=${INSTALL_DIR} (esiste: $([[ -d "$INSTALL_DIR" ]] && echo sì || echo no))"
   echo "   MODEL_DIR=${MODEL_DIR} (esiste: $([[ -d "$MODEL_DIR" ]] && echo sì || echo no))"
-  echo "   COLIBRI_MODEL=${COLIBRI_MODEL:-non impostato} (esiste: $([[ -n "${COLIBRI_MODEL:-}" && -e "${COLIBRI_MODEL}" ]] && echo sì || echo no))"
+  echo "   COLIBRI_MODEL=${COLIBRI_MODEL:-non impostato}"
   echo "   ENV_FILE=${ENV_FILE} (esiste: $([[ -f "$ENV_FILE" ]] && echo sì || echo no))"
   echo "   SERVICE_FILE=${SERVICE_FILE} (esiste: $([[ -f "$SERVICE_FILE" ]] && echo sì || echo no))"
   echo ""
