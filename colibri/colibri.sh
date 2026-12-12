@@ -1,10 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export LANG="C.UTF-8"
-export LC_ALL="C.UTF-8"
-export LANGUAGE="C.UTF-8"
-export PYTHONIOENCODING="utf-8"
+apply_en_us_utf8_env() {
+  export LANG="en_US.UTF-8"
+  export LC_ALL="en_US.UTF-8"
+  export LC_CTYPE="en_US.UTF-8"
+  export LC_NUMERIC="en_US.UTF-8"
+  export LC_TIME="en_US.UTF-8"
+  export LC_COLLATE="en_US.UTF-8"
+  export LC_MONETARY="en_US.UTF-8"
+  export LC_MESSAGES="en_US.UTF-8"
+  export LC_PAPER="en_US.UTF-8"
+  export LC_NAME="en_US.UTF-8"
+  export LC_ADDRESS="en_US.UTF-8"
+  export LC_TELEPHONE="en_US.UTF-8"
+  export LC_MEASUREMENT="en_US.UTF-8"
+  export LC_IDENTIFICATION="en_US.UTF-8"
+  export LANGUAGE="en_US.UTF-8"
+  export PYTHONIOENCODING="utf-8"
+}
+
+apply_en_us_utf8_env
 
 SCRIPT_NAME="$(basename "$0")"
 SERVICE_NAME="colibri.service"
@@ -88,25 +104,26 @@ load_existing_env() {
   if [[ -n "$ARG_PORT" ]]; then
     SERVER_PORT="$ARG_PORT"
   fi
+  apply_en_us_utf8_env
   return 0
 }
 
 show_help() {
   cat <<EOF
-${C_BOLD}Colibrì Persistent Service Manager (Ubuntu / Debian - Vulkan UTF-8)${C_RESET}
+${C_BOLD}Colibrì Persistent Service Manager (Ubuntu / Debian - Vulkan Multi-GPU en_US.UTF-8)${C_RESET}
 
 Uso:
   sudo ./${SCRIPT_NAME} [COMANDO] [OPZIONI]
 
 Comandi:
-  install          Installa dipendenze, driver/librerie Vulkan, imposta UTF-8,
-                   clona Colibrì, rileva GPU (0,1,...,n) e crea il servizio systemd.
-  --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU (0,1,...,n)
-  reconfigure      senza reinstallare i pacchetti di sistema; riavvia il servizio.
+  install          Installa dipendenze, driver/librerie Vulkan, imposta en_US.UTF-8,
+                   clona Colibrì, rileva GPU Vulkan (0,1,...,n) e crea il servizio systemd.
+  --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU Vulkan (0,1,...,n).
+  reconfigure      Alias di --reconfigure.
   update           Aggiorna il repository Colibrì, riallinea e riavvia il servizio.
   remove           Rimuove il servizio systemd, la configurazione e opzionalmente dati/repo.
   uninstall        Alias di 'remove'.
-  diagnose         Diagnostica completa (UTF-8, Vulkan, hardware, repo, systemd, log).
+  diagnose         Diagnostica completa (en_US.UTF-8, Vulkan, hardware, repo, systemd, log).
   doctor           Alias di 'diagnose'.
   devices          Mostra dispositivi hardware (GPU Vulkan 0..N, CPU, RAM, dischi).
   hw               Alias di 'devices'.
@@ -137,29 +154,35 @@ check_os_distro() {
   fi
 }
 
-configure_utf8() {
-  require_root "configure_utf8"
-  log_info "Configurazione locale UTF-8 su Ubuntu/Debian..."
+configure_en_us_utf8() {
+  require_root "configure_en_us_utf8"
+  log_info "Impostazione esclusiva locale en_US.UTF-8 su tutte le variabili d'ambiente..."
 
   if ! command -v locale-gen >/dev/null 2>&1; then
     run_shell "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq locales"
   fi
 
-  run_shell "sed -i -e 's/# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' -e 's/# *it_IT.UTF-8 UTF-8/it_IT.UTF-8 UTF-8/' -e 's/# *C.UTF-8 UTF-8/C.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true"
-  run_cmd locale-gen en_US.UTF-8 it_IT.UTF-8 C.UTF-8
-  run_cmd update-locale LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE=C.UTF-8
+  run_shell "sed -i -e 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen"
+  run_cmd locale-gen en_US.UTF-8
+  run_cmd update-locale \
+    LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
+    LC_CTYPE=en_US.UTF-8 \
+    LC_NUMERIC=en_US.UTF-8 \
+    LC_TIME=en_US.UTF-8 \
+    LC_COLLATE=en_US.UTF-8 \
+    LC_MONETARY=en_US.UTF-8 \
+    LC_MESSAGES=en_US.UTF-8 \
+    LC_PAPER=en_US.UTF-8 \
+    LC_NAME=en_US.UTF-8 \
+    LC_ADDRESS=en_US.UTF-8 \
+    LC_TELEPHONE=en_US.UTF-8 \
+    LC_MEASUREMENT=en_US.UTF-8 \
+    LC_IDENTIFICATION=en_US.UTF-8 \
+    LANGUAGE=en_US.UTF-8
 
-  export LANG="C.UTF-8"
-  export LC_ALL="C.UTF-8"
-  export LANGUAGE="C.UTF-8"
-  export PYTHONIOENCODING="utf-8"
-
-  if [[ "$DRY_RUN" -eq 0 ]]; then
-    local current_locale
-    current_locale="$(locale 2>/dev/null | head -n 3 || true)"
-    log_info "Locale attiva: ${current_locale//$'\n'/ | }"
-  fi
-  log_ok "UTF-8 configurato."
+  apply_en_us_utf8_env
+  log_ok "Locale impostata su en_US.UTF-8."
 }
 
 install_dependencies_and_vulkan() {
@@ -203,31 +226,43 @@ install_dependencies_and_vulkan() {
 }
 
 detect_vulkan_gpus() {
-  local gpu_names=()
+  # Conta solo GPU hardware Vulkan (esclude CPU / llvmpipe / lavapipe / swiftshader)
+  local gpu_count=0
   if command -v vulkaninfo >/dev/null 2>&1; then
+    local current_name=""
+    local current_type=""
     while IFS= read -r line; do
-      local name
-      name="$(echo "$line" | sed -E 's/.*deviceName[[:space:]]*=[[:space:]]*//')"
-      if [[ -n "$name" ]] && ! echo "$name" | grep -Eiq "llvmpipe|lavapipe|swiftshader|software"; then
-        gpu_names+=("$name")
+      if [[ "$line" =~ ^[[:space:]]*GPU[0-9]+: ]]; then
+        if [[ -n "$current_name" && "$current_type" != *"PHYSICAL_DEVICE_TYPE_CPU"* ]] && \
+           ! echo "$current_name" | grep -Eiq "llvmpipe|lavapipe|swiftshader|software"; then
+          gpu_count=$((gpu_count + 1))
+        fi
+        current_name=""
+        current_type=""
+      elif [[ "$line" == *"deviceName"* ]]; then
+        current_name="$(echo "$line" | sed -E 's/.*deviceName[[:space:]]*=[[:space:]]*//')"
+      elif [[ "$line" == *"deviceType"* ]]; then
+        current_type="$(echo "$line" | sed -E 's/.*deviceType[[:space:]]*=[[:space:]]*//')"
       fi
-    done < <(vulkaninfo --summary 2>/dev/null | grep -E "deviceName[[:space:]]*=" || true)
+    done < <(vulkaninfo --summary 2>/dev/null || true)
+
+    if [[ -n "$current_name" && "$current_type" != *"PHYSICAL_DEVICE_TYPE_CPU"* ]] && \
+       ! echo "$current_name" | grep -Eiq "llvmpipe|lavapipe|swiftshader|software"; then
+      gpu_count=$((gpu_count + 1))
+    fi
   fi
 
-  if [[ "${#gpu_names[@]}" -eq 0 ]] && command -v lspci >/dev/null 2>&1; then
-    while IFS= read -r line; do
-      gpu_names+=("$line")
-    done < <(lspci 2>/dev/null | grep -E -i "vga compatible controller|3d controller|display controller" | grep -viE "matrox|cirrus|virtualbox|vmware|qxl|virtio" || true)
+  if [[ "$gpu_count" -eq 0 ]] && command -v lspci >/dev/null 2>&1; then
+    gpu_count="$(lspci 2>/dev/null | grep -E -i "vga compatible controller|3d controller|display controller" | grep -viE "matrox|cirrus|virtualbox|vmware|qxl|virtio" | wc -l | tr -d ' ')"
   fi
 
-  local count="${#gpu_names[@]}"
-  if [[ "$count" -le 0 ]]; then
+  if [[ "${gpu_count:-0}" -le 0 ]]; then
     echo ""
     return 1
   fi
 
   local indices=()
-  for ((i = 0; i < count; i++)); do
+  for ((i = 0; i < gpu_count; i++)); do
     indices+=("$i")
   done
   local IFS=","
@@ -257,14 +292,14 @@ print_devices_hw() {
   echo ""
 
   if command -v vulkaninfo >/dev/null 2>&1; then
-    vulkaninfo --summary 2>/dev/null || log_warn "vulkaninfo --summary non ha restituito dettagli completi."
+    vulkaninfo --summary 2>/dev/null | grep -E "GPU[0-9]+:|deviceName|deviceType|driverName|apiVersion" || true
   else
-    log_warn "vulkaninfo non installato. Esegui '${SCRIPT_NAME} install' per installare vulkan-tools."
+    log_warn "vulkaninfo non installato."
   fi
 
   local gpu_list=""
   if gpu_list="$(detect_vulkan_gpus)"; then
-    log_ok "Lista GPU assegnabili al servizio (0,1,...,n): ${gpu_list}"
+    log_ok "Lista GPU Vulkan assegnabili (0,1,...,n): ${gpu_list}"
   else
     log_warn "Nessuna GPU hardware Vulkan rilevata automaticamente."
   fi
@@ -302,8 +337,13 @@ select_or_configure_model() {
   fi
 
   if [[ -d "$INSTALL_DIR" ]]; then
-    log_info "Catalogo/stato modelli disponibile tramite Colibrì:"
-    (cd "$INSTALL_DIR" && python3 c/coli setup --list 2>/dev/null | head -n 30) || true
+    log_info "Catalogo/stato modelli disponibile tramite Colibrì (backend Vulkan):"
+    (
+      cd "$INSTALL_DIR"
+      VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name '*.json' 2>/dev/null | tr '\n' ':' | sed 's/:$//')"
+      export VK_ICD_FILENAMES
+      python3 c/coli setup --list 2>/dev/null | head -n 35
+    ) || true
   fi
 
   if [[ -t 0 && "$DRY_RUN" -eq 0 ]]; then
@@ -340,14 +380,29 @@ write_env_and_service() {
     gpu_count="${#_arr[@]}"
   fi
 
+  local icd_list=""
+  icd_list="$(find /usr/share/vulkan/icd.d -name '*.json' 2>/dev/null | tr '\n' ':' | sed 's/:$//')"
+
   log_info "Scrittura configurazione in ${ENV_FILE} (GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
   run_cmd mkdir -p "$MODEL_DIR"
 
   local env_content
   env_content=$(cat <<EOF
-LANG=C.UTF-8
-LC_ALL=C.UTF-8
-LANGUAGE=C.UTF-8
+LANG=en_US.UTF-8
+LC_ALL=en_US.UTF-8
+LC_CTYPE=en_US.UTF-8
+LC_NUMERIC=en_US.UTF-8
+LC_TIME=en_US.UTF-8
+LC_COLLATE=en_US.UTF-8
+LC_MONETARY=en_US.UTF-8
+LC_MESSAGES=en_US.UTF-8
+LC_PAPER=en_US.UTF-8
+LC_NAME=en_US.UTF-8
+LC_ADDRESS=en_US.UTF-8
+LC_TELEPHONE=en_US.UTF-8
+LC_MEASUREMENT=en_US.UTF-8
+LC_IDENTIFICATION=en_US.UTF-8
+LANGUAGE=en_US.UTF-8
 PYTHONIOENCODING=utf-8
 
 COLIBRI_INSTALL_DIR="${INSTALL_DIR}"
@@ -358,6 +413,7 @@ COLIBRI_PORT="${SERVER_PORT}"
 COLIBRI_BACKEND="vulkan"
 COLIBRI_GPU_LIST="${gpu_list}"
 COLIBRI_GPU_COUNT="${gpu_count}"
+VK_ICD_FILENAMES="${icd_list}"
 COLIBRI_USER="${RUN_USER}"
 EOF
 )
@@ -374,9 +430,21 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
-export LANG="C.UTF-8"
-export LC_ALL="C.UTF-8"
-export LANGUAGE="C.UTF-8"
+export LANG="en_US.UTF-8"
+export LC_ALL="en_US.UTF-8"
+export LC_CTYPE="en_US.UTF-8"
+export LC_NUMERIC="en_US.UTF-8"
+export LC_TIME="en_US.UTF-8"
+export LC_COLLATE="en_US.UTF-8"
+export LC_MONETARY="en_US.UTF-8"
+export LC_MESSAGES="en_US.UTF-8"
+export LC_PAPER="en_US.UTF-8"
+export LC_NAME="en_US.UTF-8"
+export LC_ADDRESS="en_US.UTF-8"
+export LC_TELEPHONE="en_US.UTF-8"
+export LC_MEASUREMENT="en_US.UTF-8"
+export LC_IDENTIFICATION="en_US.UTF-8"
+export LANGUAGE="en_US.UTF-8"
 export PYTHONIOENCODING="utf-8"
 
 if [[ -f /etc/default/colibri ]]; then
@@ -391,6 +459,11 @@ if [[ -n "${COLIBRI_GPU_LIST:-}" ]]; then
   export COLIBRI_VULKAN_GPUS="${COLIBRI_GPU_LIST}"
   export VK_VISIBLE_DEVICES="${COLIBRI_GPU_LIST}"
   export GGML_VK_VISIBLE_DEVICES="${COLIBRI_GPU_LIST}"
+  export GGML_VULKAN_DEVICE="${COLIBRI_GPU_LIST}"
+fi
+
+if [[ -n "${VK_ICD_FILENAMES:-}" ]]; then
+  export VK_ICD_FILENAMES
 fi
 
 if [[ -f "c/coli" ]]; then
@@ -430,9 +503,21 @@ Wants=network-online.target
 Type=simple
 User=${RUN_USER}
 EnvironmentFile=${ENV_FILE}
-Environment="LANG=C.UTF-8"
-Environment="LC_ALL=C.UTF-8"
-Environment="LANGUAGE=C.UTF-8"
+Environment="LANG=en_US.UTF-8"
+Environment="LC_ALL=en_US.UTF-8"
+Environment="LC_CTYPE=en_US.UTF-8"
+Environment="LC_NUMERIC=en_US.UTF-8"
+Environment="LC_TIME=en_US.UTF-8"
+Environment="LC_COLLATE=en_US.UTF-8"
+Environment="LC_MONETARY=en_US.UTF-8"
+Environment="LC_MESSAGES=en_US.UTF-8"
+Environment="LC_PAPER=en_US.UTF-8"
+Environment="LC_NAME=en_US.UTF-8"
+Environment="LC_ADDRESS=en_US.UTF-8"
+Environment="LC_TELEPHONE=en_US.UTF-8"
+Environment="LC_MEASUREMENT=en_US.UTF-8"
+Environment="LC_IDENTIFICATION=en_US.UTF-8"
+Environment="LANGUAGE=en_US.UTF-8"
 Environment="PYTHONIOENCODING=utf-8"
 ExecStart=${WRAPPER_BIN}
 Restart=always
@@ -461,7 +546,7 @@ do_install() {
   require_root "install"
   load_existing_env
   check_os_distro
-  configure_utf8
+  configure_en_us_utf8
   install_dependencies_and_vulkan
   sync_colibri_repo
   select_or_configure_model
@@ -473,7 +558,7 @@ do_install() {
 do_reconfigure() {
   require_root "--reconfigure"
   load_existing_env
-  configure_utf8
+  configure_en_us_utf8
   select_or_configure_model
   write_env_and_service
   log_ok "Riconfigurazione completata (--reconfigure)."
@@ -482,7 +567,7 @@ do_reconfigure() {
 do_update() {
   require_root "update"
   load_existing_env
-  configure_utf8
+  configure_en_us_utf8
   sync_colibri_repo
 
   if [[ -x "${INSTALL_DIR}/start-here.sh" && "$DRY_RUN" -eq 0 ]]; then
@@ -524,9 +609,9 @@ do_remove() {
 do_diagnose() {
   load_existing_env
   echo -e "${C_BOLD}=== Diagnostica Colibrì ===${C_RESET}"
-  echo "1. Locale / UTF-8:"
-  echo "   LANG=${LANG:-non impostato} | LC_ALL=${LC_ALL:-non impostato} | PYTHONIOENCODING=${PYTHONIOENCODING:-non impostato}"
-  locale -a 2>/dev/null | grep -E -i "utf-8|utf8" | head -n 10 || true
+  echo "1. Locale (solo en_US.UTF-8):"
+  echo "   LANG=${LANG:-non impostato} | LC_ALL=${LC_ALL:-non impostato} | LANGUAGE=${LANGUAGE:-non impostato}"
+  locale -a 2>/dev/null | grep -i "en_us.utf-8" || true
   echo ""
 
   echo "2. Pacchetti & Tool chiave:"
