@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-
 export LANG="C.UTF-8"
 export LC_ALL="C.UTF-8"
 export LANGUAGE="C.UTF-8"
@@ -47,7 +46,19 @@ run_cmd() {
   if [[ "$DEBUG_MODE" -eq 1 ]]; then
     printf "%b[DEBUG EXEC]%b %s\n" "$C_INFO" "$C_RESET" "$*"
   fi
-  eval "$@"
+  "$@"
+}
+
+run_shell() {
+  local cmd_str="$1"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf "%b[SIMULAZIONE]%b %s\n" "$C_WARN" "$C_RESET" "$cmd_str"
+    return 0
+  fi
+  if [[ "$DEBUG_MODE" -eq 1 ]]; then
+    printf "%b[DEBUG SH]%b %s\n" "$C_INFO" "$C_RESET" "$cmd_str"
+  fi
+  bash -c "$cmd_str"
 }
 
 require_root() {
@@ -131,12 +142,12 @@ configure_utf8() {
   log_info "Configurazione locale UTF-8 su Ubuntu/Debian..."
 
   if ! command -v locale-gen >/dev/null 2>&1; then
-    run_cmd "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq locales"
+    run_shell "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq locales"
   fi
 
-  run_cmd "sed -i -e 's/# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' -e 's/# *it_IT.UTF-8 UTF-8/it_IT.UTF-8 UTF-8/' -e 's/# *C.UTF-8 UTF-8/C.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true"
-  run_cmd "locale-gen en_US.UTF-8 it_IT.UTF-8 C.UTF-8 >/dev/null"
-  run_cmd "update-locale LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE=C.UTF-8"
+  run_shell "sed -i -e 's/# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' -e 's/# *it_IT.UTF-8 UTF-8/it_IT.UTF-8 UTF-8/' -e 's/# *C.UTF-8 UTF-8/C.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true"
+  run_cmd locale-gen en_US.UTF-8 it_IT.UTF-8 C.UTF-8
+  run_cmd update-locale LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE=C.UTF-8
 
   export LANG="C.UTF-8"
   export LC_ALL="C.UTF-8"
@@ -181,11 +192,11 @@ install_dependencies_and_vulkan() {
     pkgs+=(libshaderc-dev)
   fi
 
-  run_cmd "DEBIAN_FRONTEND=noninteractive apt-get update -qq"
-  run_cmd "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${pkgs[*]}"
+  run_shell "DEBIAN_FRONTEND=noninteractive apt-get update -qq"
+  run_shell "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${pkgs[*]}"
 
   if [[ "$RUN_USER" != "root" ]]; then
-    run_cmd "usermod -aG video,render \"${RUN_USER}\" 2>/dev/null || true"
+    run_cmd usermod -aG video,render "$RUN_USER" || true
   fi
 
   log_ok "Dipendenze e stack Vulkan installati."
@@ -262,19 +273,21 @@ print_devices_hw() {
 sync_colibri_repo() {
   require_root "sync_colibri_repo"
   log_info "Sincronizzazione repository Colibrì in ${INSTALL_DIR}..."
-  run_cmd "mkdir -p \"$(dirname \"${INSTALL_DIR}\")\" \"${MODEL_DIR}\""
+  run_cmd mkdir -p "$(dirname "$INSTALL_DIR")" "$MODEL_DIR"
 
   if [[ -d "${INSTALL_DIR}/.git" ]]; then
-    run_cmd "git -C \"${INSTALL_DIR}\" fetch --all --prune && git -C \"${INSTALL_DIR}\" pull --ff-only"
+    run_cmd git -C "$INSTALL_DIR" fetch --all --prune
+    run_cmd git -C "$INSTALL_DIR" pull --ff-only
   else
-    run_cmd "rm -rf \"${INSTALL_DIR}\" && git clone --depth 1 \"${REPO_URL}\" \"${INSTALL_DIR}\""
+    run_cmd rm -rf "$INSTALL_DIR"
+    run_cmd git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
   fi
 
   if [[ -x "${INSTALL_DIR}/start-here.sh" ]]; then
-    run_cmd "chmod +x \"${INSTALL_DIR}/start-here.sh\""
+    run_cmd chmod +x "${INSTALL_DIR}/start-here.sh"
   fi
   if [[ -f "${INSTALL_DIR}/c/coli" ]]; then
-    run_cmd "chmod +x \"${INSTALL_DIR}/c/coli\""
+    run_cmd chmod +x "${INSTALL_DIR}/c/coli"
   fi
   log_ok "Repository Colibrì pronto in ${INSTALL_DIR}."
 }
@@ -328,7 +341,7 @@ write_env_and_service() {
   fi
 
   log_info "Scrittura configurazione in ${ENV_FILE} (GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
-  run_cmd "mkdir -p \"${MODEL_DIR}\""
+  run_cmd mkdir -p "$MODEL_DIR"
 
   local env_content
   env_content=$(cat <<EOF
@@ -438,9 +451,9 @@ EOF
     chmod 644 "$SERVICE_FILE"
   fi
 
-  run_cmd "systemctl daemon-reload"
-  run_cmd "systemctl enable ${SERVICE_NAME}"
-  run_cmd "systemctl restart ${SERVICE_NAME}"
+  run_cmd systemctl daemon-reload
+  run_cmd systemctl enable "$SERVICE_NAME"
+  run_cmd systemctl restart "$SERVICE_NAME"
   log_ok "Servizio ${SERVICE_NAME} configurato e avviato."
 }
 
@@ -454,7 +467,7 @@ do_install() {
   select_or_configure_model
   write_env_and_service
   log_ok "Installazione completata."
-  run_cmd "systemctl status ${SERVICE_NAME} --no-pager || true"
+  run_cmd systemctl status "$SERVICE_NAME" --no-pager || true
 }
 
 do_reconfigure() {
@@ -486,10 +499,10 @@ do_remove() {
   load_existing_env
   log_warn "Rimozione del servizio ${SERVICE_NAME} e della configurazione..."
 
-  run_cmd "systemctl stop ${SERVICE_NAME} 2>/dev/null || true"
-  run_cmd "systemctl disable ${SERVICE_NAME} 2>/dev/null || true"
-  run_cmd "rm -f \"${SERVICE_FILE}\" \"${ENV_FILE}\" \"${WRAPPER_BIN}\""
-  run_cmd "systemctl daemon-reload && systemctl reset-failed 2>/dev/null || true"
+  run_cmd systemctl stop "$SERVICE_NAME" || true
+  run_cmd systemctl disable "$SERVICE_NAME" || true
+  run_cmd rm -f "$SERVICE_FILE" "$ENV_FILE" "$WRAPPER_BIN"
+  run_shell "systemctl daemon-reload && systemctl reset-failed 2>/dev/null || true"
 
   if [[ -t 0 && "$DRY_RUN" -eq 0 ]]; then
     read -r -p "Vuoi eliminare anche la directory del repository (${INSTALL_DIR})? [s/N]: " del_repo
