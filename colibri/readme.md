@@ -1,15 +1,3 @@
-COLIBRÌ: Motore minuscolo, modello immenso
-
-Sito web Ultima pubblicazione
-
-Sito web · Discord · Inglese · 简体中文 · 繁體中文 · Italiano · 日本語 · Bahasa Indonesia · Portoghese (Brasil) · Español · Francese · Deutsch · Русский
-
-Motore minuscolo, modello immenso. Colibri gestisce modelli aperti molto grandi sul Macchina che hai già. Un modello di misto di esperti composto da centinaia di miliardi di parametri usa solo una piccola parte di sé stesso per ogni token, quindi Colibri mantiene quella parte nella RAM e legge il resto, gli esperti, dal disco quando il modello li chiede. Pure C, un file per ogni famiglia di modelli, nessuna GPU richiesta.
-
-Tredici locomotive circolano oggi. Dieci sono per modelli linguistici: GLM-5.2/5.3 (che esegue anche Mistral-Large-4), GLM-5.3-Flash, Inkling, Kimi K3 (e K3.1 Pro), DeepSeek V4 Flash, DeepSeek V4.1 Flash, MiMo-V2.6 Flash (e Pro), Qwen3.8-Flash-Next (che esegue anche Qwen4-35B-A3B), Qwen3.6 (che esegue anche Qwen3-Coder, il modello denso Qwen3.8-27B, Flint, Muse Spark Open e LFM3-VL) e OLMoE. Uno disegna immagini: Qwen-Image-2.1. Due decisioni di risposta: Laya e GLiNER2.5-Decide, con un terzo modello decisionale, Clef, sul Qwen3.6 motore. I modelli linguistici si basano anche sui file GGUF già pubblicati, letti così come sono (GGUF), sulla CPU, su qualsiasi GPU tramite Vulkan e sulle schede NVIDIA tramite CUDA. Quale per la mia macchina
-
-
-
 # Colibrì  Service (`colibri.sh`)
 
 Script di installazione, configurazione e gestione completa per eseguire **[Colibrì](https://github.com/JustVugg/colibri)** come **servizio persistente `systemd`** su **Ubuntu** e **Debian**, sfruttando **tutte le GPU hardware disponibili (`0,1,...,n`) tramite backend Vulkan**.
