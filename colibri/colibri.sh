@@ -328,40 +328,6 @@ sync_colibri_repo() {
   log_ok "Repository Colibrì pronto in ${INSTALL_DIR}."
 }
 
-read_net_totals() {
-  awk -F'[: ]+' '
-    NR > 2 && $2 != "" && $2 != "lo" {
-      rx += $3
-      tx += $11
-    }
-    END { printf "%d %d\n", rx + 0, tx + 0 }
-  ' /proc/net/dev 2>/dev/null || echo "0 0"
-}
-
-format_bytes_rate() {
-  local bytes="$1"
-  awk -v b="$bytes" '
-    BEGIN {
-      if (b < 1024) printf "%.0f B/s", b
-      else if (b < 1048576) printf "%.1f KB/s", b / 1024
-      else if (b < 1073741824) printf "%.2f MB/s", b / 1048576
-      else printf "%.2f GB/s", b / 1073741824
-    }
-  '
-}
-
-format_bytes_total() {
-  local bytes="$1"
-  awk -v b="$bytes" '
-    BEGIN {
-      if (b < 1024) printf "%.0f B", b
-      else if (b < 1048576) printf "%.1f KB", b / 1024
-      else if (b < 1073741824) printf "%.2f MB", b / 1048576
-      else printf "%.2f GB", b / 1073741824
-    }
-  '
-}
-
 print_setup_banner_and_run() {
   local gpu_list="$1"
   local icd_list="$2"
@@ -382,44 +348,6 @@ print_setup_banner_and_run() {
     return 0
   fi
 
-  local prev_rx=0 prev_tx=0
-  read -r prev_rx prev_tx < <(read_net_totals)
-  local start_rx="$prev_rx" start_tx="$prev_tx"
-  local monitor_pid=""
-
-  (
-    local interval=5
-    local elapsed=0
-    while true; do
-      sleep "$interval"
-      elapsed=$((elapsed + interval))
-      local curr_rx=0 curr_tx=0
-      read -r curr_rx curr_tx < <(read_net_totals)
-      local delta_rx=$((curr_rx - prev_rx))
-      local delta_tx=$((curr_tx - prev_tx))
-      (( delta_rx < 0 )) && delta_rx=0
-      (( delta_tx < 0 )) && delta_tx=0
-      local rate_rx=$((delta_rx / interval))
-      local rate_tx=$((delta_tx / interval))
-      local session_rx=$((curr_rx - start_rx))
-      local session_tx=$((curr_tx - start_tx))
-      (( session_rx < 0 )) && session_rx=0
-      (( session_tx < 0 )) && session_tx=0
-
-      printf "\n%b[RETE]%b %ds | RX: %s (tot: %s) | TX: %s (tot: %s) -> CTRL+C quando appare il monitor API\n" \
-        "$C_INFO" "$C_RESET" \
-        "$elapsed" \
-        "$(format_bytes_rate "$rate_rx")" "$(format_bytes_total "$session_rx")" \
-        "$(format_bytes_rate "$rate_tx")" "$(format_bytes_total "$session_tx")"
-
-      prev_rx="$curr_rx"
-      prev_tx="$curr_tx"
-    done
-  ) &
-  monitor_pid=$!
-
-  trap 'kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true' INT TERM EXIT
-
   set +e
   (
     cd "$INSTALL_DIR"
@@ -439,10 +367,6 @@ print_setup_banner_and_run() {
   )
   local setup_rc=$?
   set -e
-
-  kill "$monitor_pid" 2>/dev/null || true
-  wait "$monitor_pid" 2>/dev/null || true
-  trap - INT TERM EXIT
 
   if [[ "$setup_rc" -eq 130 ]]; then
     log_ok "Setup interrotto dall'utente con CTRL+C. Ora esegui 'reboot' per riavviare e usare l'ambiente configurato."
