@@ -28,9 +28,8 @@ SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}"
 ENV_FILE="/etc/default/colibri"
 WRAPPER_BIN="/usr/local/bin/colibri-service-runner"
 
-REPO_URL="https://github.com/JustVugg/colibri.git"
 INSTALL_DIR="${COLIBRI_INSTALL_DIR:-/opt/colibri}"
-MODEL_DIR="${COLIBRI_MODEL_DIR:-/var/lib/colibri/models}"
+MODEL_DIR="${COLIBRI_MODEL_DIR:-/root/colibri-models}"
 RUN_USER="${COLIBRI_USER:-root}"
 SERVER_PORT="${COLIBRI_PORT:-8080}"
 SERVER_HOST="${COLIBRI_HOST:-127.0.0.1}"
@@ -41,6 +40,7 @@ ACTION=""
 ARG_MODEL=""
 ARG_MODEL_DIR=""
 ARG_PORT=""
+ARG_START_NOW=0
 
 C_RESET="\033[0m"
 C_BOLD="\033[1m"
@@ -109,49 +109,33 @@ load_existing_env() {
 }
 
 show_help() {
-  printf "%bColibrì Persistent Service Manager (Ubuntu / Debian - Vulkan Multi-GPU en_US.UTF-8)%b\n\n" "$C_BOLD" "$C_RESET"
+  printf "%bColibrì Service & Env Configurator (Vulkan Multi-GPU en_US.UTF-8)%b\n\n" "$C_BOLD" "$C_RESET"
   cat <<EOF
 Uso:
   sudo ./${SCRIPT_NAME} [COMANDO] [OPZIONI]
 
 Comandi:
-  install          Installa servizi, dipendenze e stack Vulkan, imposta SOLO en_US.UTF-8,
-                   clona Colibrì, rileva GPU Vulkan (0,1,...,n), configura systemd e avvia
-                   il setup di Colibrì (da interrompere con CTRL+C quando appare il monitor API).
-  --reconfigure    Riconfigura modello, directory modelli, porta e lista GPU Vulkan (0,1,...,n).
+  install          Imposta SOLO en_US.UTF-8, rileva GPU Vulkan (0,1,...,n), scrive
+                   /etc/default/colibri, runner e unità systemd colibri.service.
+  --reconfigure    Aggiorna variabili d'ambiente, modello, directory, porta e GPU Vulkan.
   reconfigure      Alias di --reconfigure.
-  update           Aggiorna il repository Colibrì, riallinea e riavvia il servizio.
-  remove           Rimuove il servizio systemd, la configurazione e opzionalmente dati/repo.
+  remove           Rimuove servizio systemd, runner e file di configurazione.
   uninstall        Alias di 'remove'.
-  diagnose         Diagnostica completa (en_US.UTF-8, Vulkan, hardware, repo, systemd, log).
+  diagnose         Diagnostica locale en_US.UTF-8, GPU Vulkan, file e servizio systemd.
   doctor           Alias di 'diagnose'.
   devices          Mostra dispositivi hardware (GPU Vulkan 0..N, CPU, RAM, dischi).
   hw               Alias di 'devices'.
-  debug            Abilita modalità debug e mostra diagnostica + log in tempo reale.
   help, -h, --help Mostra questo messaggio.
 
 Opzioni:
   --simulate       Simula le operazioni senza modificare il sistema (alias: --dry-run).
   --dry-run        Simula le operazioni senza modificare il sistema.
   --debug          Attiva output di debug dettagliato.
-  --model ID_O_DIR Specifica l'ID o il percorso directory del modello.
-  --model-dir DIR  Specifica la directory base dei modelli.
-  --port PORT      Specifica la porta di ascolto su localhost (default: ${SERVER_PORT}).
+  --model DIR      Percorso directory del modello (es. /root/colibri-models/flint-q3).
+  --model-dir DIR  Directory base dei modelli (default: ${MODEL_DIR}).
+  --port PORT      Porta server (default: ${SERVER_PORT}).
+  --start          Avvia/riavvia colibri.service subito dopo aver scritto la configurazione.
 EOF
-}
-
-check_os_distro() {
-  if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    local id_like="${ID_LIKE:-}"
-    local id="${ID:-}"
-    if [[ "$id" != "ubuntu" && "$id" != "debian" && "$id_like" != *"ubuntu"* && "$id_like" != *"debian"* ]]; then
-      log_warn "Distribuzione rilevata: '${PRETTY_NAME:-$id}'. Ottimizzato per Ubuntu e Debian."
-    else
-      log_info "Distribuzione compatibile rilevata: ${PRETTY_NAME:-$id}"
-    fi
-  fi
 }
 
 configure_en_us_utf8() {
@@ -185,46 +169,6 @@ configure_en_us_utf8() {
 
   apply_en_us_utf8_env
   log_ok "Locale impostata esclusivamente su en_US.UTF-8."
-}
-
-install_dependencies_and_vulkan() {
-  require_root "install"
-  log_info "Installazione servizi, dipendenze, librerie, tool e driver Vulkan..."
-
-  local pkgs=(
-    build-essential
-    cmake
-    ninja-build
-    pkg-config
-    git
-    curl
-    ca-certificates
-    jq
-    pciutils
-    python3
-    python3-pip
-    python3-venv
-    mesa-vulkan-drivers
-    libvulkan1
-    libvulkan-dev
-    vulkan-tools
-    vulkan-validationlayers
-  )
-
-  if apt-cache show glslc >/dev/null 2>&1; then
-    pkgs+=(glslc)
-  elif apt-cache show libshaderc-dev >/dev/null 2>&1; then
-    pkgs+=(libshaderc-dev)
-  fi
-
-  run_shell "DEBIAN_FRONTEND=noninteractive apt-get update -qq"
-  run_shell "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${pkgs[*]}"
-
-  if [[ "$RUN_USER" != "root" ]]; then
-    run_cmd usermod -aG video,render "$RUN_USER" || true
-  fi
-
-  log_ok "Servizi, dipendenze e stack Vulkan installati."
 }
 
 detect_vulkan_gpus() {
@@ -306,98 +250,23 @@ print_devices_hw() {
   fi
 }
 
-sync_colibri_repo() {
-  require_root "sync_colibri_repo"
-  log_info "Sincronizzazione repository Colibrì in ${INSTALL_DIR}..."
-  run_cmd mkdir -p "$(dirname "$INSTALL_DIR")" "$MODEL_DIR"
-
-  if [[ -d "${INSTALL_DIR}/.git" ]]; then
-    run_cmd git -C "$INSTALL_DIR" fetch --all --prune
-    run_cmd git -C "$INSTALL_DIR" pull --ff-only
-  else
-    run_cmd rm -rf "$INSTALL_DIR"
-    run_cmd git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
-  fi
-
-  if [[ -x "${INSTALL_DIR}/start-here.sh" ]]; then
-    run_cmd chmod +x "${INSTALL_DIR}/start-here.sh"
-  fi
-  if [[ -f "${INSTALL_DIR}/c/coli" ]]; then
-    run_cmd chmod +x "${INSTALL_DIR}/c/coli"
-  fi
-  log_ok "Repository Colibrì pronto in ${INSTALL_DIR}."
-}
-
-print_setup_banner_and_run() {
-  local gpu_list="$1"
-  local icd_list="$2"
-
-  printf "\n%b========================================================================%b\n" "$C_WARN" "$C_RESET"
-  printf "%b   ISTRUZIONI SETUP COLIBRI - LEGGI PRIMA DELL'AVVIO DEL SETUP%b\n" "$C_BOLD" "$C_RESET"
-  printf "%b========================================================================%b\n" "$C_WARN" "$C_RESET"
-  printf "  1. Ora parte il setup di Colibrì (download e preparazione modello).\n"
-  printf "  2. Attendi finché il setup completa e compare il MONITOR ONLINE con le\n"
-  printf "     informazioni del server e delle API su %s:%s.\n" "$SERVER_HOST" "$SERVER_PORT"
-  printf "  3. Appena vedi quel monitor online, INTERROMPI con %bCTRL+C%b.\n" "$C_BOLD" "$C_RESET"
-  printf "  4. Poi RIAVVIA il sistema (%breboot%b): troverai ambiente, locale\n" "$C_BOLD" "$C_RESET"
-  printf "     en_US.UTF-8, GPU Vulkan (%s) e servizio systemd già configurati.\n" "${gpu_list:-0}"
-  printf "%b========================================================================%b\n\n" "$C_WARN" "$C_RESET"
-
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    log_warn "[SIMULAZIONE] Lancerebbe 'python3 c/coli setup' e attenderebbe l'interruzione dell'utente con CTRL+C."
-    return 0
-  fi
-
-  set +e
-  (
-    cd "$INSTALL_DIR"
-    export COLIBRI_BACKEND="vulkan"
-    export COLIBRI_VULKAN_GPUS="${gpu_list:-0}"
-    export VK_VISIBLE_DEVICES="${gpu_list:-0}"
-    export GGML_VK_VISIBLE_DEVICES="${gpu_list:-0}"
-    export GGML_VULKAN_DEVICE="${gpu_list:-0}"
-    [[ -n "$icd_list" ]] && export VK_ICD_FILENAMES="$icd_list"
-    [[ -n "${COLIBRI_MODEL:-}" ]] && export COLI_MODEL="${COLIBRI_MODEL}"
-
-    if [[ -n "${COLIBRI_MODEL:-}" ]]; then
-      python3 c/coli setup --model "${COLIBRI_MODEL}"
-    else
-      python3 c/coli setup
-    fi
-  )
-  local setup_rc=$?
-  set -e
-
-  if [[ "$setup_rc" -eq 130 ]]; then
-    log_ok "Setup interrotto dall'utente con CTRL+C. Ora esegui 'reboot' per riavviare e usare l'ambiente configurato."
-  else
-    log_info "Setup Colibrì terminato (codice uscita: ${setup_rc}). Riavvia il sistema con 'reboot' se il monitor API era già comparso."
-  fi
-}
-
-select_or_configure_model() {
-  local current_model="${COLIBRI_MODEL:-}"
-  local gpu_list=""
-  gpu_list="$(detect_vulkan_gpus || true)"
-
-  log_info "Backend target: Vulkan | GPU rilevate (0,1,...,n): ${gpu_list:-nessuna}"
-  if command -v vulkaninfo >/dev/null 2>&1; then
-    vulkaninfo --summary 2>/dev/null | grep -E "GPU[0-9]+:|deviceName|driverName" | head -n 12 || true
-  fi
+configure_variables_prompt() {
+  local current_model="${COLIBRI_MODEL:-${COLI_MODEL:-}}"
 
   if [[ -n "$ARG_MODEL" ]]; then
     COLIBRI_MODEL="$ARG_MODEL"
-    log_info "Modello impostato da riga di comando: ${COLIBRI_MODEL}"
   fi
 
   if [[ -t 0 && "$DRY_RUN" -eq 0 && -z "$ARG_MODEL" ]]; then
     echo ""
-    read -r -p "ID o percorso modello opzionale per il servizio [${current_model:-lascia vuoto per scelta durante setup}]: " input_model
+    read -r -p "Percorso directory modello [${current_model:-lascia vuoto}]: " input_model
     if [[ -n "$input_model" ]]; then
       COLIBRI_MODEL="$input_model"
+    else
+      COLIBRI_MODEL="$current_model"
     fi
 
-    read -r -p "Directory modelli [${MODEL_DIR}]: " input_dir
+    read -r -p "Directory base modelli [${MODEL_DIR}]: " input_dir
     if [[ -n "$input_dir" ]]; then
       MODEL_DIR="$input_dir"
     fi
@@ -406,12 +275,13 @@ select_or_configure_model() {
     if [[ -n "$input_port" ]]; then
       SERVER_PORT="$input_port"
     fi
+  else
+    COLIBRI_MODEL="${COLIBRI_MODEL:-$current_model}"
   fi
-  return 0
 }
 
-write_env_and_service() {
-  require_root "write_env_and_service"
+write_service_and_env() {
+  require_root "write_service_and_env"
 
   local gpu_list=""
   local gpu_count=0
@@ -423,8 +293,7 @@ write_env_and_service() {
   local icd_list=""
   icd_list="$(find /usr/share/vulkan/icd.d -name '*.json' 2>/dev/null | tr '\n' ':' | sed 's/:$//')"
 
-  log_info "Scrittura configurazione in ${ENV_FILE} (Backend: vulkan | GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
-  run_cmd mkdir -p "$MODEL_DIR"
+  log_info "Scrittura variabili e servizio in ${ENV_FILE} (GPU Vulkan: '${gpu_list:-nessuna}', conteggio: ${gpu_count})..."
 
   local env_content
   env_content=$(cat <<EOF
@@ -494,7 +363,6 @@ if [[ -f /etc/default/colibri ]]; then
 fi
 
 cd "${COLIBRI_INSTALL_DIR:-/opt/colibri}"
-mkdir -p "${COLIBRI_MODEL_DIR:-/var/lib/colibri/models}"
 
 if [[ -n "${COLIBRI_GPU_LIST:-}" ]]; then
   export COLIBRI_VULKAN_GPUS="${COLIBRI_GPU_LIST}"
@@ -580,39 +448,30 @@ EOF
 
   run_cmd systemctl daemon-reload
   run_cmd systemctl enable "$SERVICE_NAME"
-  log_ok "Servizio ${SERVICE_NAME} configurato e abilitato (verrà avviato al riavvio o dopo il setup)."
+  log_ok "Servizio ${SERVICE_NAME} e variabili configurati."
 
-  print_setup_banner_and_run "$gpu_list" "$icd_list"
+  if [[ "$ARG_START_NOW" -eq 1 ]]; then
+    run_cmd systemctl restart "$SERVICE_NAME"
+    log_ok "Servizio ${SERVICE_NAME} riavviato."
+  fi
 }
 
 do_install() {
   require_root "install"
   load_existing_env
-  check_os_distro
   configure_en_us_utf8
-  install_dependencies_and_vulkan
-  sync_colibri_repo
-  select_or_configure_model
-  write_env_and_service
-  log_ok "Procedura completata. Riavvia con 'reboot' per avviare l'ambiente configurato."
+  configure_variables_prompt
+  write_service_and_env
+  log_ok "Configurazione servizi e variabili completata."
 }
 
 do_reconfigure() {
   require_root "--reconfigure"
   load_existing_env
   configure_en_us_utf8
-  select_or_configure_model
-  write_env_and_service
-  log_ok "Riconfigurazione completata (--reconfigure)."
-}
-
-do_update() {
-  require_root "update"
-  load_existing_env
-  configure_en_us_utf8
-  sync_colibri_repo
-  write_env_and_service
-  log_ok "Motore Colibrì aggiornato e configurazione riallineata."
+  configure_variables_prompt
+  write_service_and_env
+  log_ok "Riconfigurazione servizi e variabili completata."
 }
 
 do_remove() {
@@ -624,22 +483,7 @@ do_remove() {
   run_cmd systemctl disable "$SERVICE_NAME" || true
   run_cmd rm -f "$SERVICE_FILE" "$ENV_FILE" "$WRAPPER_BIN"
   run_shell "systemctl daemon-reload && systemctl reset-failed 2>/dev/null || true"
-
-  if [[ -t 0 && "$DRY_RUN" -eq 0 ]]; then
-    read -r -p "Vuoi eliminare anche la directory del repository (${INSTALL_DIR})? [s/N]: " del_repo
-    if [[ "${del_repo,,}" == "s" || "${del_repo,,}" == "y" ]]; then
-      rm -rf "$INSTALL_DIR"
-      log_info "Repository rimosso: ${INSTALL_DIR}"
-    fi
-
-    read -r -p "Vuoi eliminare anche i modelli scaricati in (${MODEL_DIR})? [s/N]: " del_models
-    if [[ "${del_models,,}" == "s" || "${del_models,,}" == "y" ]]; then
-      rm -rf "$MODEL_DIR"
-      log_info "Directory modelli rimossa: ${MODEL_DIR}"
-    fi
-  fi
-
-  log_ok "Rimozione completata."
+  log_ok "Servizio e file di configurazione rimossi."
 }
 
 do_diagnose() {
@@ -650,17 +494,7 @@ do_diagnose() {
   locale -a 2>/dev/null | grep -i "en_us.utf-8" || true
   echo ""
 
-  echo "2. Pacchetti & Tool chiave:"
-  for bin in git python3 gcc make cmake vulkaninfo glslc; do
-    if command -v "$bin" >/dev/null 2>&1; then
-      echo "   [OK] $bin -> $(command -v "$bin")"
-    else
-      echo "   [MANCANTE] $bin"
-    fi
-  done
-  echo ""
-
-  echo "3. GPU & Vulkan:"
+  echo "2. GPU Vulkan:"
   local gpu_list=""
   if gpu_list="$(detect_vulkan_gpus)"; then
     echo "   [OK] GPU Vulkan rilevate (0,1,...,n): ${gpu_list}"
@@ -669,39 +503,28 @@ do_diagnose() {
   fi
   echo ""
 
-  echo "4. Repository & Configurazione:"
-  echo "   INSTALL_DIR=${INSTALL_DIR} (esiste: $([[ -d "$INSTALL_DIR" ]] && echo sì || echo no))"
-  echo "   MODEL_DIR=${MODEL_DIR} (esiste: $([[ -d "$MODEL_DIR" ]] && echo sì || echo no))"
+  echo "3. Variabili & File:"
+  echo "   INSTALL_DIR=${INSTALL_DIR}"
+  echo "   MODEL_DIR=${MODEL_DIR}"
   echo "   COLIBRI_MODEL=${COLIBRI_MODEL:-non impostato}"
+  echo "   COLI_MODEL=${COLI_MODEL:-non impostato}"
   echo "   ENV_FILE=${ENV_FILE} (esiste: $([[ -f "$ENV_FILE" ]] && echo sì || echo no))"
+  echo "   WRAPPER_BIN=${WRAPPER_BIN} (esiste: $([[ -x "$WRAPPER_BIN" ]] && echo sì || echo no))"
   echo "   SERVICE_FILE=${SERVICE_FILE} (esiste: $([[ -f "$SERVICE_FILE" ]] && echo sì || echo no))"
   echo ""
 
-  echo "5. Stato Servizio Systemd (${SERVICE_NAME}):"
+  echo "4. Stato Servizio Systemd (${SERVICE_NAME}):"
   systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || echo "   enabled: n/d"
   systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo "   active: n/d"
   echo ""
 
-  echo "6. Ultimi log del servizio:"
-  journalctl -u "$SERVICE_NAME" -n 25 --no-pager 2>/dev/null || log_warn "Nessun log journalctl disponibile per ${SERVICE_NAME}."
-}
-
-do_debug() {
-  DEBUG_MODE=1
-  set -x
-  load_existing_env
-  log_info "Avvio modalità DEBUG per ${SERVICE_NAME}..."
-  do_diagnose
-  set +x
-  if systemctl is-active "$SERVICE_NAME" >/dev/null 2>&1; then
-    log_info "Streaming log in tempo reale (CTRL+C per uscire):"
-    journalctl -u "$SERVICE_NAME" -f
-  fi
+  echo "5. Ultimi log del servizio:"
+  journalctl -u "$SERVICE_NAME" -n 20 --no-pager 2>/dev/null || log_warn "Nessun log journalctl disponibile."
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    install|--reconfigure|reconfigure|update|remove|uninstall|diagnose|doctor|devices|hw|debug)
+    install|--reconfigure|reconfigure|remove|uninstall|diagnose|doctor|devices|hw)
       if [[ -z "$ACTION" ]]; then
         ACTION="$1"
       else
@@ -735,6 +558,10 @@ while [[ $# -gt 0 ]]; do
       ARG_PORT="${2:-}"
       shift 2
       ;;
+    --start)
+      ARG_START_NOW=1
+      shift
+      ;;
     *)
       log_err "Argomento non riconosciuto: '$1'. Usa '${SCRIPT_NAME} help'."
       exit 1
@@ -751,9 +578,6 @@ case "$ACTION" in
   --reconfigure|reconfigure)
     do_reconfigure
     ;;
-  update)
-    do_update
-    ;;
   remove|uninstall)
     do_remove
     ;;
@@ -763,8 +587,5 @@ case "$ACTION" in
   devices|hw)
     load_existing_env
     print_devices_hw
-    ;;
-  debug)
-    do_debug
     ;;
 esac
