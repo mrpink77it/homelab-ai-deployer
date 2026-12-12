@@ -1,13 +1,11 @@
-# Colibrì Service & Environment Manager (`colibri.sh`)
+# Colibrì Service (`colibri.sh`)
 
-Script di configurazione e gestione del servizio persistente `systemd` (`colibri.service`) e delle variabili d'ambiente per **[Colibrì](https://github.com/JustVugg/colibri)** su **Ubuntu** e **Debian**.
-
+Script di configurazione del servizio `systemd` (`colibri.service`) per **[Colibrì](https://github.com/JustVugg/colibri)** su **Ubuntu** e **Debian**.
 
 ## Requisiti di sistema
 
 - **Sistema operativo:** Ubuntu o Debian (es. Debian 12/13, Ubuntu 22.04/24.04+)
-- **Privilegi:** accesso `root` o `sudo` per le operazioni che modificano sistema, locale, file di configurazione o `systemd` (non richiesto in modalità `--simulate`)
-- **Hardware e prerequisiti:** GPU compatibili con Vulkan (AMD, NVIDIA, Intel) con stack Vulkan installato, repository Colibrì (es. in `/opt/colibri`) e modelli preparati manualmente
+- **Privilegi:** accesso `root` o `sudo` per le operazioni che modificano sistema,
 
 ---
 
