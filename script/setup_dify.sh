@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Script di Installazione Dify con Logging Avanzato e Debug a Video
+# Script di Installazione Dify 
 # ==============================================================================
 
 set -euo pipefail
