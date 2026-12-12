@@ -2,8 +2,7 @@
 set -u
 
 # ==============================================================================
-# Proxmox VE — RAMDisk Orchestrator & Stack Telemetry Installer
-# Nodo target: nettuno (CT 100..118)
+# Proxmox VE — RAM-Disk
 # ==============================================================================
 
 LXC_CONF_DIR="/etc/pve/lxc/"
